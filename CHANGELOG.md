@@ -1,5 +1,39 @@
 # Changelog
 
+## [1.3.13] - 2026-12-14
+
+### Fixed
+
+- **A reload now loads the current app.** The offline cache answered with an old `app.js`, so the PDF export could stay on an earlier build after an update. The app's own files come from the network first now, and the saved copy answers only when there is no network.
+
+- **The version is bumped** to 1.3.13 in the page, the cache name and the file names, so an old cache is dropped when the new one installs.
+
+## [1.3.12] - 2026-12-12
+
+### Fixed
+
+- **The contents list no longer shows its numbers twice.** Each line read "1. 1 Section 1", because the list mark and the section number both appeared. The list mark is off now.
+
+- **A table that runs onto the next page repeats its row of headings** in the PDF, so the columns stay named on every page.
+
+## [1.3.11] - 2026-12-12
+
+### Fixed
+
+- **A long contents panel no longer leaves a blank first page.** A band taller than a page (the contents panel, a long table) is now cut to each page it crosses, so the text under it keeps its place instead of moving to the next page.
+
+- **The page number sits a little higher**, inside the printable area of A4 and Letter paper.
+
+## [1.3.10] - 2026-12-12
+
+### Fixed
+
+- **The PDF export now looks like the sheet.** It used to draw every word in a squeezed Helvetica, ran the lines into each other, lost the spaces in the copied text, dropped every formula and left the later pages blank. The paper's own faces (Palatino, Jakarta, JetBrains Mono) are embedded now, every word keeps the place the browser gave it, formulas are placed, and pages break between blocks.
+
+### Added
+
+- **Paper size for the export.** A picker next to **Export PDF** chooses A4 or Letter, and the choice is kept in this browser.
+
 ## [1.3.9] - 2026-11-26
 
 ### Fixed

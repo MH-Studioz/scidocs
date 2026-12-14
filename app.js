@@ -1449,6 +1449,32 @@ Close with the main takeaway.
     return src.slice(i + 1, close);
   }
 
+  /* End offset of a command and its arguments: \name[opt]{arg}{arg2}, with
+     nested braces and brackets. */
+  function commandEnd(src, start) {
+    let i = start + 1;
+    while (i < src.length && /[A-Za-z]/.test(src[i])) i += 1;
+    if (src[i] === '*') i += 1;
+    for (;;) {
+      let j = i;
+      while (j < src.length && /\s/.test(src[j])) j += 1;
+      if (src[j] === '[') {
+        const close = matchBracket(src, j);
+        if (close < 0) break;
+        i = close + 1;
+        continue;
+      }
+      if (src[j] === '{') {
+        const close = matchBrace(src, j);
+        if (close < 0) break;
+        i = close + 1;
+        continue;
+      }
+      break;
+    }
+    return i;
+  }
+
   function removeArgCommand(src, name) {
     const re = new RegExp('\\\\' + name + '\\*?(?![A-Za-z])');
     const m = re.exec(src);
@@ -1499,6 +1525,13 @@ Close with the main takeaway.
       if (!m) {
         out += text[i];
         i++;
+        continue;
+      }
+      /* \and joins the author names. The command takes no argument and is not
+         in the map, so it needs its own case. */
+      if (m[1] === 'and') {
+        out += ' and ';
+        i += m[0].length;
         continue;
       }
       const handler = map[m[1]];
@@ -3491,16 +3524,51 @@ Close with the main takeaway.
       const endIdx = after.search(/\\end\s*\{document\}/);
       body = endIdx >= 0 ? after.slice(0, endIdx) : after;
     } else {
-      const preambleLine = /^\s*\\(documentclass|usepackage|RequirePackage|newcommand|renewcommand|providecommand|newenvironment|DeclareMathOperator|DeclareRobustCommand|def|let|title|author|date|geometry|pagestyle|thispagestyle|setlength|addtolength|setcounter|bibliography|bibliographystyle|graphicspath|hypersetup|newtheorem)\b/;
-      /* Preamble lines are blanked rather than removed: every offset in the
-         rendered body then still points at the same place in the source, which
-         the on-sheet editor relies on. */
+      /* A preamble command can hold an argument that spans several lines, so
+         the whole command is removed, not just its first line. Every removed
+         character becomes a space: offsets in the rendered body then still
+         point at the same place in the source, which the sheet editor uses. */
+      const preambleRe = new RegExp('\\\\(' + [
+        'documentclass',
+        'usepackage',
+        'RequirePackage',
+        'newcommand',
+        'renewcommand',
+        'providecommand',
+        'newenvironment',
+        'DeclareMathOperator',
+        'DeclareRobustCommand',
+        'def',
+        'let',
+        'title',
+        'author',
+        'date',
+        'geometry',
+        'pagestyle',
+        'thispagestyle',
+        'setlength',
+        'addtolength',
+        'setcounter',
+        'bibliography',
+        'bibliographystyle',
+        'graphicspath',
+        'hypersetup',
+        'newtheorem'
+      ].join('|') + ')\\b', 'g');
+      const kept = src.split('');
       const pre = [];
-      body = src.split('\n').map((line) => {
-        if (!preambleLine.test(line)) return line;
-        pre.push(line);
-        return line.replace(/[^\r]/g, ' ');
-      }).join('\n');
+      let pm;
+      while ((pm = preambleRe.exec(src)) !== null) {
+        const lineStart = src.lastIndexOf('\n', pm.index) + 1;
+        if (/[^\s]/.test(src.slice(lineStart, pm.index))) continue;
+        const stop = commandEnd(src, pm.index);
+        pre.push(src.slice(pm.index, stop).trim());
+        for (let k = pm.index; k < stop; k += 1) {
+          if (kept[k] !== '\n' && kept[k] !== '\r') kept[k] = ' ';
+        }
+        preambleRe.lastIndex = stop;
+      }
+      body = kept.join('');
       preamble = pre.join('\n');
     }
 
@@ -4275,6 +4343,51 @@ Close with the main takeaway.
   }
 
   const scheduleRender = debounce(() => renderNow(), 240);
+
+  /* A small handle for the browser console and automated checks. */
+  window.SciDocs = {
+    /* The same parts the console handle uses, for tests of the export. */
+    buildPdfBlob: (...args) => buildPdfBlob(...args),
+    typesetMath: (...args) => typesetMath(...args),
+    pdfMeasureLines: (...args) => pdfMeasureLines(...args),
+    compile: (source) => compileDocument(source),
+    render: () => renderNow(),
+    getSource: () => (cm ? cm.getValue() : ''),
+    setSource: (text) => {
+      if (!cm) return;
+      cm.setValue(String(text));
+      renderNow();
+    },
+    images: (map) => {
+      const project = activeProject();
+      if (!project) return null;
+      project.images = sanitizeImages(map || {});
+      persist();
+      renderImageList();
+      renderNow();
+      return Object.keys(project.images);
+    },
+    pdfBlob: async (options) => {
+      if (!cm) throw new Error('The editor is not ready');
+      const opts = options || {};
+      const result = compileDocument(cm.getValue());
+      const host = document.createElement('div');
+      host.className = 'pdf-stage';
+      host.style.cssText = 'position:fixed;left:-20000px;top:0;width:700px;height:auto';
+      const sheet = document.createElement('article');
+      sheet.className = 'paper';
+      sheet.innerHTML = result.html || '';
+      host.appendChild(sheet);
+      document.body.appendChild(host);
+      try {
+        await typesetMath(host, result.ctx && result.ctx.macros);
+        return await buildPdfBlob(sheet, result.meta, opts);
+      } finally {
+        host.remove();
+      }
+    }
+  };
+
 
   /* ------------------------------------------------------------------ *
    *  Editor
@@ -6553,29 +6666,71 @@ Close with the main takeaway.
   /* ------------------------------------------------------------------ *
    *  PDF export
    *
-   *  The previous export rasterized the whole preview with html2canvas,
-   *  which locks the main thread on some machines and left the toolbar
-   *  stuck on “Rendering…”. This exporter never snapshots the page: the
-   *  body text is written as real, selectable PDF text, figures are
-   *  embedded from the attached image data, and formulas alone are
-   *  rasterized — from MathJax's self-contained SVG output at 4×.
+   *  The preview already does the hard part: line breaking, hyphenation,
+   *  justification, table cell widths, figure sizes. The exporter keeps that
+   *  work. It lays the document out once at the print width (A4 or Letter,
+   *  the app's print margins, 11.5 pt), measures the browser's own lines,
+   *  cells, rules and pictures, and writes exactly that into a PDF:
+   *    - body text is real text in the paper's own letterforms. The bundled
+   *      faces (Palatino for serif, Jakarta for sans, JetBrains Mono for code)
+   *      are embedded, so a copy of the PDF keeps its letters and the text
+   *      stays selectable and searchable;
+   *    - every word keeps the place the browser gave it, so a justified line
+   *      stays justified and a wrapped line keeps its spacing;
+   *    - a word carries a space before it, so a copy of the page reads with
+   *      its spaces;
+   *    - formulas are the preview's own KaTeX drawing at print resolution;
+   *    - pictures keep their own pixels;
+   *    - rules, table borders, bands and list markers are vector shapes;
+   *    - pages break between blocks: a table row, a formula or a figure is
+   *      never cut in two, and the text never runs past a margin.
    * ------------------------------------------------------------------ */
 
   const PDF_LIBS = {
-    jsPdf: 'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js',
-    mathJax: 'https://cdn.jsdelivr.net/npm/mathjax@3.2.2/es5/tex-svg.js'
+    jsPdf: 'https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js'
   };
-  const PDF_PAGE = { width: 595.28, height: 841.89, margin: 56, footer: 24 };
-  const PDF_MATH_SCALE = 4;
-  const PDF_WINANSI = '€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ';
-  const PDF_GREEK = {
-    'α': 'alpha', 'β': 'beta', 'γ': 'gamma', 'δ': 'delta', 'ε': 'epsilon', 'ζ': 'zeta',
-    'η': 'eta', 'θ': 'theta', 'ι': 'iota', 'κ': 'kappa', 'λ': 'lambda', 'μ': 'mu',
-    'ν': 'nu', 'ξ': 'xi', 'π': 'pi', 'ρ': 'rho', 'σ': 'sigma', 'τ': 'tau',
-    'υ': 'upsilon', 'φ': 'phi', 'χ': 'chi', 'ψ': 'psi', 'ω': 'omega',
-    'Γ': 'Gamma', 'Δ': 'Delta', 'Θ': 'Theta', 'Λ': 'Lambda', 'Ξ': 'Xi', 'Π': 'Pi',
-    'Σ': 'Sigma', 'Υ': 'Upsilon', 'Φ': 'Phi', 'Ψ': 'Psi', 'Ω': 'Omega'
+  /* The print margins of @page in styles.css: 15 mm at the sides, 16 mm at
+     the top and the bottom. */
+  const PDF_FORMATS = {
+    a4: { key: 'a4', label: 'A4', width: 595.28, height: 841.89, marginX: 42.52, marginY: 45.35 },
+    letter: { key: 'letter', label: 'Letter', width: 612, height: 792, marginX: 42.52, marginY: 45.35 }
   };
+  Object.keys(PDF_FORMATS).forEach((key) => {
+    const format = PDF_FORMATS[key];
+    format.contentWidth = format.width - format.marginX * 2;
+    format.usableHeight = format.height - format.marginY * 2;
+  });
+  const PDF_TYPE = { size: 11.5 };
+  const PDF_MATH_SCALE = 3;
+  const PDF_PAPER_KEY = 'scidocs.pdfPaper';
+
+  /* The bundled faces, so the PDF draws the paper's own letters without a
+     network request. Palatino is the metric twin of the Palatino / Iowan Old
+     Style stack of the preview. */
+  const PDF_FACES = {
+    serif: {
+      family: 'SciDocsSerif',
+      normal: 'Palatino-Regular.ttf',
+      bold: 'Palatino-Bold.ttf',
+      italic: 'Palatino-Italic.ttf',
+      bolditalic: 'Palatino-BoldItalic.ttf'
+    },
+    sans: {
+      family: 'SciDocsSans',
+      normal: 'Jakarta-Regular.ttf',
+      bold: 'Jakarta-Bold.ttf',
+      italic: 'Jakarta-Italic.ttf',
+      bolditalic: 'Jakarta-Bold.ttf'
+    },
+    mono: {
+      family: 'SciDocsMono',
+      normal: 'JetBrainsMono-Regular.ttf',
+      bold: 'JetBrainsMono-Bold.ttf',
+      italic: 'JetBrainsMono-Regular.ttf',
+      bolditalic: 'JetBrainsMono-Bold.ttf'
+    }
+  };
+  const PDF_FONT_DIR = '/fonts/';
 
   const pdfScripts = new Map();
 
@@ -6604,961 +6759,879 @@ Close with the main takeaway.
     });
   }
 
-  function ensureMathJax() {
-    if (window.MathJax && window.MathJax.tex2svg) return Promise.resolve(window.MathJax);
-    return loadPdfScript(PDF_LIBS.mathJax).then(() => {
-      const mj = window.MathJax;
-      if (!mj || !mj.tex2svg) throw new Error('MathJax did not register');
-      if (mj.startup && mj.startup.promise) return mj.startup.promise.then(() => mj);
-      return mj;
-    });
-  }
+  /* One face as base64, fetched once and kept for the next export. */
+  const pdfFontFiles = new Map();
 
-  /* WinAnsi (the standard PDF fonts) cannot encode every character a
-     document can contain. Replace what has a sane plain-text form and fall
-     back to a name, so a stray symbol never breaks the whole export. */
-  function pdfSafeText(text) {
-    let out = '';
-    for (const ch of String(text)) {
-      const code = ch.codePointAt(0);
-      if (code === 0x2016) { out += '||'; continue; }
-      if (code === 0x220e) { continue; }
-      if (code === 0x2212) { out += '-'; continue; }
-      if (code === 0x2192) { out += '->'; continue; }
-      if (code === 0x2190) { out += '<-'; continue; }
-      if (code === 0x2264) { out += '<='; continue; }
-      if (code === 0x2265) { out += '>='; continue; }
-      if (code === 0x2260) { out += '!='; continue; }
-      if (code === 0x2248) { out += '~='; continue; }
-      if (code === 0x221e) { out += 'inf'; continue; }
-      if (code === 0x00a0) { out += ' '; continue; }
-      if (code === 0x2032) { out += "'"; continue; }
-      if (code === 0x2033) { out += '"'; continue; }
-      if (code === 0x2026) { out += '...'; continue; }
-      if (code < 32) { out += ' '; continue; }
-      if (code <= 0x7e) { out += ch; continue; }
-      if (code >= 0xa0 && code <= 0xff) { out += ch; continue; }
-      if (PDF_WINANSI.indexOf(ch) >= 0) { out += ch; continue; }
-      if (PDF_GREEK[ch]) { out += PDF_GREEK[ch]; continue; }
-      out += '';
-    }
-    return out;
+  function pdfLoadFace(file) {
+    if (pdfFontFiles.has(file)) return pdfFontFiles.get(file);
+    const pending = fetch(PDF_FONT_DIR + file)
+      .then((response) => {
+        if (!response.ok) throw new Error('font ' + file);
+        return response.arrayBuffer();
+      })
+      .then((buffer) => {
+        const bytes = new Uint8Array(buffer);
+        let binary = '';
+        const step = 4096;
+        for (let index = 0; index < bytes.length; index += step) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(index, index + step));
+        }
+        return btoa(binary);
+      })
+      .catch(() => null);
+    pdfFontFiles.set(file, pending);
+    return pending;
   }
 
   function pdfColorOf(css) {
     const match = /rgba?\(([^)]+)\)/.exec(css || '');
     if (!match) return null;
-    const parts = match[1].split(',').map((part) => parseFloat(part));
+    const parts = match[1].split(/[,\s/]+/).filter(Boolean).map((part) => parseFloat(part));
     if (parts.length < 3 || parts.slice(0, 3).some((part) => !isFinite(part))) return null;
+    if (parts.length > 3 && parts[3] < 0.06) return null;
     return parts.slice(0, 3).map((part) => Math.max(0, Math.min(255, Math.round(part))));
   }
 
-  /* Maps the computed style of a preview node onto a PDF font. */
-  function pdfStyleOf(cs, scale) {
-    const familyCss = String(cs.fontFamily || '').toLowerCase();
-    let family = 'times';
-    if (/mono|courier/.test(familyCss)) family = 'courier';
-    else if (/jakarta|inter|sans-serif/.test(familyCss)) family = 'helvetica';
-    const bold = (parseInt(cs.fontWeight, 10) || 400) >= 600;
-    const italic = /italic|oblique/.test(cs.fontStyle || '');
-    const fontStyle = bold && italic ? 'bolditalic' : bold ? 'bold' : italic ? 'italic' : 'normal';
-    const size = parseFloat(cs.fontSize);
+  function pdfIsBlank(css) {
+    return !css || /^transparent$|rgba\([^)]*,\s*0(\.0+)?\s*\)/.test(String(css).trim());
+  }
+
+  function pdfSafeText(text) {
+    return String(text == null ? '' : text).replace(/[\u0000-\u001f\u007f]/g, ' ');
+  }
+
+  /* Which bundled face a computed font stack asks for. */
+  function pdfFontKind(family) {
+    const stack = String(family || '').toLowerCase();
+    if (/mono|courier|consolas|menlo/.test(stack)) return 'mono';
+    if (/sans|jakarta|segoe|system-ui|helvetica|arial|inter|roboto/.test(stack)) return 'sans';
+    return 'serif';
+  }
+
+  const pdfAscentCache = new Map();
+  let pdfMetricContext = null;
+
+  /* The ascent of a face, in pixels, the way the browser lays out its line:
+     the measure that turns a text box top into the baseline. */
+  function pdfAscentOf(style) {
+    const key = style.kind + '|' + (style.weight >= 600 ? 'b' : 'n') + '|' + (style.italic ? 'i' : 'r') + '|' + Math.round(style.size * 10);
+    if (pdfAscentCache.has(key)) return pdfAscentCache.get(key);
+    if (!pdfMetricContext) pdfMetricContext = document.createElement('canvas').getContext('2d');
+    let ascent = style.size * 0.8;
+    try {
+      pdfMetricContext.font = (style.italic ? 'italic ' : '') + (style.weight >= 600 ? '700 ' : '400 ') + style.size + 'px ' + style.family;
+      const metrics = pdfMetricContext.measureText('HgÄ');
+      if (metrics.fontBoundingBoxAscent > 0) ascent = metrics.fontBoundingBoxAscent;
+    } catch (_) { /* the fallback remains */ }
+    pdfAscentCache.set(key, ascent);
+    return ascent;
+  }
+
+  function pdfStyleOf(cs) {
+    const size = parseFloat(cs.fontSize) || 12;
     return {
-      family,
-      fontStyle,
-      size: Math.max(5.5, (isFinite(size) ? size : 15) * scale),
-      color: pdfColorOf(cs.color) || [17, 24, 39],
-      rise: 0
+      size,
+      weight: parseInt(cs.fontWeight, 10) || 400,
+      italic: /italic|oblique/.test(String(cs.fontStyle || '')),
+      family: cs.fontFamily,
+      kind: pdfFontKind(cs.fontFamily),
+      color: cs.color
     };
   }
 
-  function pdfLineHeight(cs, style) {
-    const raw = parseFloat(cs.lineHeight);
-    if (isFinite(raw) && raw > 0) return raw;
-    return style.size * 1.5;
+  function pdfFaceFor(style) {
+    const kind = PDF_FACES[style.kind] || PDF_FACES.serif;
+    const styleName = (style.weight >= 600 ? 'bold' : 'normal') + (style.italic ? 'italic' : '');
+    return { kind: style.kind, family: kind.family, style: styleName, file: kind[styleName] };
   }
 
-  function mathTexOf(el) {
-    const annotation = el.querySelector('annotation[encoding="application/x-tex"]');
-    if (annotation && annotation.textContent.trim()) return annotation.textContent;
-    return (el.textContent || '').trim();
-  }
+  /* ------------------------------------------------------------------ *
+   *  Measurement
+   * ------------------------------------------------------------------ */
 
-  function baselineProbe(el) {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'display:inline-block;width:0;height:0;margin:0;padding:0;border:0;vertical-align:baseline';
-    el.parentNode.insertBefore(probe, el);
-    const rect = probe.getBoundingClientRect();
-    probe.remove();
-    return rect.bottom;
-  }
-
-  function svgAspect(svg) {
-    const viewBox = svg.getAttribute('viewBox');
-    if (viewBox) {
-      const parts = viewBox.split(/[\s,]+/).map((part) => parseFloat(part));
-      if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) return parts[3] / parts[2];
+  /* Lines of text, in document order. Each line holds its words with the
+     exact rectangle the browser gave each word and the face it was drawn in. */
+  function pdfMeasureLines(root) {
+    const lines = [];
+    const range = document.createRange();
+    const skip = 'script, style, noscript, svg, .katex, .katex-mathml';
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => {
+        if (!node.nodeValue || !/\S/.test(node.nodeValue)) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest(skip)) return NodeFilter.FILTER_REJECT;
+        const cs = getComputedStyle(parent);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    const words = [];
+    let node = walker.nextNode();
+    while (node) {
+      const parent = node.parentElement;
+      const cs = getComputedStyle(parent);
+      const style = pdfStyleOf(cs);
+      style.ascent = pdfAscentOf(style);
+      const value = node.nodeValue;
+      const pattern = /\S+/g;
+      let match = pattern.exec(value);
+      while (match) {
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0.2 && rect.height > 0.2);
+        rects.forEach((rect) => {
+          words.push({
+            text: match[0],
+            el: parent,
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+            style
+          });
+        });
+        match = pattern.exec(value);
+      }
+      node = walker.nextNode();
     }
-    const w = parseFloat(svg.getAttribute('width'));
-    const h = parseFloat(svg.getAttribute('height'));
-    if (w > 0 && h > 0) return h / w;
-    return 0.36;
+
+    /* Words that share a text box top belong to the same line. */
+    words.sort((a, b) => a.top - b.top || a.left - b.left);
+    words.forEach((word) => {
+      const last = lines[lines.length - 1];
+      const same = last && Math.abs(word.top - last.top) < Math.max(2.5, word.style.size * 0.22);
+      if (same) {
+        last.words.push(word);
+        last.right = Math.max(last.right, word.right);
+        last.bottom = Math.max(last.bottom, word.bottom);
+        return;
+      }
+      lines.push({ top: word.top, bottom: word.bottom, left: word.left, right: word.right, words: [word] });
+    });
+    lines.forEach((line) => {
+      line.words.sort((a, b) => a.left - b.left);
+      line.left = Math.min.apply(null, line.words.map((word) => word.left));
+      line.right = Math.max.apply(null, line.words.map((word) => word.right));
+      line.bottom = Math.max.apply(null, line.words.map((word) => word.bottom));
+      line.el = line.words[0].el;
+      line.top = Math.min.apply(null, line.words.map((word) => word.top));
+    });
+    return lines;
   }
 
-  function rasterizeMath(mathJax, tex, display, widthPt, heightPt) {
-    const output = mathJax.tex2svg(tex, { display });
-    const svg = output.querySelector('svg');
-    if (!svg) return null;
-    svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
-    const width = Math.max(2, Math.ceil(widthPt * PDF_MATH_SCALE));
-    const height = Math.max(2, Math.ceil(heightPt * PDF_MATH_SCALE));
-    if (width * height > 24000000) return null;
-    const markup = svg.outerHTML;
-    return new Promise((resolve) => {
-      const image = new Image();
-      image.onload = () => {
-        try {
-          const canvas = document.createElement('canvas');
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext('2d');
-          ctx.drawImage(image, 0, 0, width, height);
-          resolve(canvas.toDataURL('image/png'));
-        } catch (_) {
-          resolve(null);
-        }
+  /* Backgrounds and borders: bands, table rules, cells, chips, rule lines. */
+  function pdfMeasureBlocks(root) {
+    const out = [];
+    Array.from(root.querySelectorAll('*')).forEach((el) => {
+      if (el.closest('.katex')) return;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 0.4 || rect.height < 0.4) return;
+      const fill = pdfIsBlank(cs.backgroundColor) ? null : pdfColorOf(cs.backgroundColor);
+      const width = (value) => parseFloat(value) || 0;
+      const sides = {
+        top: width(cs.borderTopWidth) >= 0.3 && !pdfIsBlank(cs.borderTopColor) && cs.borderTopStyle !== 'none',
+        right: width(cs.borderRightWidth) >= 0.3 && !pdfIsBlank(cs.borderRightColor) && cs.borderRightStyle !== 'none',
+        bottom: width(cs.borderBottomWidth) >= 0.3 && !pdfIsBlank(cs.borderBottomColor) && cs.borderBottomStyle !== 'none',
+        left: width(cs.borderLeftWidth) >= 0.3 && !pdfIsBlank(cs.borderLeftColor) && cs.borderLeftStyle !== 'none'
       };
-      image.onerror = () => resolve(null);
-      image.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
+      if (!fill && !sides.top && !sides.right && !sides.bottom && !sides.left) return;
+      out.push({
+        el,
+        rect,
+        fill,
+        sides,
+        widths: {
+          top: width(cs.borderTopWidth),
+          right: width(cs.borderRightWidth),
+          bottom: width(cs.borderBottomWidth),
+          left: width(cs.borderLeftWidth)
+        },
+        colors: {
+          top: pdfColorOf(cs.borderTopColor) || pdfColorOf(cs.color),
+          right: pdfColorOf(cs.borderRightColor) || pdfColorOf(cs.color),
+          bottom: pdfColorOf(cs.borderBottomColor) || pdfColorOf(cs.color),
+          left: pdfColorOf(cs.borderLeftColor) || pdfColorOf(cs.color)
+        },
+        radius: Math.min(width(cs.borderTopLeftRadius), rect.width / 2, rect.height / 2)
+      });
+    });
+    return out;
+  }
+
+  /* Pictures that can be placed: the sheet holds every figure as a data URL. */
+  function pdfMeasurePictures(root) {
+    const out = [];
+    Array.from(root.querySelectorAll('img')).forEach((img) => {
+      const source = img.getAttribute('src') || '';
+      const rect = img.getBoundingClientRect();
+      if (!source.startsWith('data:image/') || rect.width < 0.5 || rect.height < 0.5) return;
+      out.push({ el: img, rect, source });
+    });
+    return out;
+  }
+
+  /* Every formula of the preview, with the box the browser gave it. */
+  function pdfMeasureMath(root) {
+    const out = [];
+    Array.from(root.querySelectorAll('.katex')).forEach((katex) => {
+      if (katex.parentElement && katex.parentElement.closest('.katex')) return;
+      const box = katex.getBoundingClientRect();
+      if (box.width < 1 || box.height < 1) return;
+      out.push({ el: katex, rect: box });
+    });
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ *
+   *  Drawing one formula
+   * ------------------------------------------------------------------ */
+
+  /* A formula is the preview's own KaTeX drawing, read into a canvas: its
+     letters with the KaTeX faces, its fraction and radical rules, and its
+     stretched delimiters (SVG paths). It is drawn at three times the print
+     size, so the letters stay sharp on paper. */
+  function pdfRasterMath(el, scale) {
+    const origin = el.getBoundingClientRect();
+    const width = Math.max(2, Math.ceil(origin.width * scale));
+    const height = Math.max(2, Math.ceil(origin.height * scale));
+    if (width * height > 16000000) return Promise.resolve(null);
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.textBaseline = 'alphabetic';
+    const local = (rect) => ({
+      x: rect.left - origin.left,
+      y: rect.top - origin.top,
+      w: rect.width,
+      h: rect.height
+    });
+    const downloads = [];
+    const nodes = [el].concat(Array.from(el.querySelectorAll('*')));
+    nodes.forEach((element) => {
+      if (element.closest('.katex-mathml')) return;
+      const tag = element.tagName ? element.tagName.toLowerCase() : '';
+      const cs = getComputedStyle(element);
+      if (cs.display === 'none' || cs.visibility === 'hidden') return;
+      const rect = element.getBoundingClientRect();
+      if (rect.width < 0.4 || rect.height < 0.4) return;
+      const at = local(rect);
+      if (tag === 'svg') {
+        /* a stretched delimiter or a radical: its own paths, no fonts */
+        const markup = new XMLSerializer().serializeToString(element);
+        const url = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(markup);
+        downloads.push(new Promise((resolve) => {
+          const image = new Image();
+          image.onload = () => {
+            try { ctx.drawImage(image, at.x, at.y, at.w, at.h); } catch (_) { /* skip */ }
+            resolve();
+          };
+          image.onerror = resolve;
+          image.src = url;
+        }));
+        return;
+      }
+      if (element.closest('svg')) return;
+      const fill = pdfIsBlank(cs.backgroundColor) ? null : pdfColorOf(cs.backgroundColor);
+      if (fill) {
+        ctx.fillStyle = 'rgb(' + fill.join(',') + ')';
+        ctx.fillRect(at.x, at.y, at.w, at.h);
+      }
+      const width = (value) => parseFloat(value) || 0;
+      const sides = [
+        ['top', width(cs.borderTopWidth), cs.borderTopColor, cs.borderTopStyle],
+        ['right', width(cs.borderRightWidth), cs.borderRightColor, cs.borderRightStyle],
+        ['bottom', width(cs.borderBottomWidth), cs.borderBottomColor, cs.borderBottomStyle],
+        ['left', width(cs.borderLeftWidth), cs.borderLeftColor, cs.borderLeftStyle]
+      ];
+      sides.forEach((side) => {
+        if (side[1] < 0.25 || side[3] === 'none' || pdfIsBlank(side[2])) return;
+        const color = pdfColorOf(side[2]) || [0, 0, 0];
+        ctx.fillStyle = 'rgb(' + color.join(',') + ')';
+        if (side[0] === 'top') ctx.fillRect(at.x, at.y, at.w, side[1]);
+        if (side[0] === 'bottom') ctx.fillRect(at.x, at.y + at.h - side[1], at.w, side[1]);
+        if (side[0] === 'left') ctx.fillRect(at.x, at.y, side[1], at.h);
+        if (side[0] === 'right') ctx.fillRect(at.x + at.w - side[1], at.y, side[1], at.h);
+      });
+    });
+    const range = document.createRange();
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => (node.nodeValue && /\S/.test(node.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT)
+    });
+    let node = walker.nextNode();
+    while (node) {
+      const parent = node.parentElement;
+      if (parent && !parent.closest('svg') && !parent.closest('.katex-mathml')) {
+        const cs = getComputedStyle(parent);
+        if (cs.display !== 'none' && cs.visibility !== 'hidden') {
+          const size = parseFloat(cs.fontSize) || 12;
+          const italic = /italic|oblique/.test(String(cs.fontStyle || ''));
+          const color = pdfColorOf(cs.color) || [17, 24, 39];
+          ctx.font = (italic ? 'italic ' : '') + (Number(cs.fontWeight) >= 600 ? '700 ' : '400 ') + size + 'px ' + cs.fontFamily;
+          ctx.fillStyle = 'rgb(' + color.join(',') + ')';
+          range.selectNodeContents(node);
+          const rects = Array.from(range.getClientRects());
+          rects.forEach((rect) => {
+            if (!rect.width) return;
+            const metrics = ctx.measureText(node.nodeValue);
+            const ascent = metrics.fontBoundingBoxAscent || size * 0.8;
+            ctx.fillText(node.nodeValue, rect.left - origin.left, rect.top - origin.top + ascent);
+          });
+        }
+      }
+      node = walker.nextNode();
+    }
+    return Promise.all(downloads).then(() => {
+      try {
+        return canvas.toDataURL('image/png');
+      } catch (_) {
+        return null;
+      }
     });
   }
 
-  function measureImage(src) {
-    return new Promise((resolve) => {
-      const image = new Image();
-      image.onload = () => resolve({ w: image.naturalWidth || 0, h: image.naturalHeight || 0 });
-      image.onerror = () => resolve(null);
-      image.src = src;
-    });
+  /* ------------------------------------------------------------------ *
+   *  Pages
+   * ------------------------------------------------------------------ */
+
+  /* The block that must not be split: a table row, a whole small table, a
+     formula block or a figure with its caption. */
+  function pdfKeepUnit(el, root, usablePx) {
+    let node = el;
+    let row = null;
+    let guard = 0;
+    while (node && node !== root && guard < 40) {
+      const tag = node.tagName ? node.tagName.toLowerCase() : '';
+      if (tag === 'tr' && !row) row = node;
+      if (node.classList) {
+        const height = node.getBoundingClientRect().height;
+        if (node.classList.contains('doc-table-wrap') && height <= usablePx * 0.9) return node;
+        if (node.classList.contains('doc-figure') && height <= usablePx * 0.95) return node;
+        if (node.classList.contains('eq-block')) return node;
+      }
+      node = node.parentElement;
+      guard += 1;
+    }
+    return row;
   }
 
-  const PDF_BLOCK_TAGS = new Set(['p', 'div', 'section', 'article', 'figure', 'figcaption', 'ul', 'ol', 'dl', 'table', 'pre', 'blockquote', 'nav', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr']);
+  /* One word of the page: real text, in the embedded face, with a space in
+     front of it so a copy of the page reads with its spaces. */
+  function pdfWriteWord(doc, word, xPt, yPt, sizePt, spaceWidth) {
+    const face = word.face || pdfFaceFor(word.style);
+    doc.setFont(face.family, face.style);
+    doc.setFontSize(sizePt);
+    doc.setTextColor(word.ink[0], word.ink[1], word.ink[2]);
+    if (spaceWidth > 0) doc.text(' ' + pdfSafeText(word.text), xPt - spaceWidth, yPt);
+    else doc.text(pdfSafeText(word.text), xPt, yPt);
+  }
 
-  /* Builds the downloadable PDF for the compiled stage. */
-  async function buildPdfBlob(paper, meta) {
+  async function buildPdfBlob(sheet, meta, options) {
+    const opts = options || {};
+    const format = PDF_FORMATS[opts.paper] || PDF_FORMATS.a4;
     const JsPDF = await ensureJsPdf();
-    const mathJax = await ensureMathJax();
+    const ptPerPx = 0.75;
+    const contentPx = format.contentWidth / ptPerPx;
+    const usablePx = format.usableHeight / ptPerPx;
 
-    const paperStyle = getComputedStyle(paper);
-    const padX = (parseFloat(paperStyle.paddingLeft) || 0) + (parseFloat(paperStyle.paddingRight) || 0);
-    const contentPx = Math.max(120, (parseFloat(paperStyle.width) || paper.offsetWidth || 700) - padX);
-    const scale = (PDF_PAGE.width - PDF_PAGE.margin * 2) / contentPx;
+    const root = document.createElement('article');
+    root.className = 'paper is-pdf-sheet';
+    root.innerHTML = sheet.innerHTML;
+    root.style.width = contentPx + 'px';
+    root.style.maxWidth = 'none';
+    root.style.margin = '0';
+    root.style.padding = '0';
+    root.style.borderRadius = '0';
+    root.style.boxShadow = 'none';
+    root.style.fontSize = PDF_TYPE.size + 'pt';
+    root.style.lineHeight = '1.6';
+    const host = document.createElement('div');
+    host.className = 'pdf-stage';
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'position:fixed;left:-20000px;top:0;width:' + (contentPx + 120) + 'px;height:auto';
+    host.appendChild(root);
+    document.body.appendChild(host);
 
-    const doc = new JsPDF({ unit: 'pt', format: 'a4', orientation: 'portrait', compress: true });
-    if (meta) {
+    try {
+      /* The pictures of a figure must be decoded before they can be placed:
+         a sheet that sits off screen would otherwise keep them lazy. */
+      const pictures = Array.from(root.querySelectorAll('img'));
+      pictures.forEach((img) => {
+        img.loading = 'eager';
+        img.decoding = 'sync';
+      });
+      await Promise.all(pictures.map((img) => {
+        if (img.complete && img.naturalWidth) return Promise.resolve();
+        return new Promise((resolve) => {
+          img.addEventListener('load', resolve, { once: true });
+          img.addEventListener('error', resolve, { once: true });
+          setTimeout(resolve, 4000);
+        });
+      }));
+      if (document.fonts && document.fonts.ready) await document.fonts.ready.catch(() => {});
+      /* The sheet is styled when it is inserted; a timer gives the browser
+         its chance to lay it out, even in a background tab. */
+      await new Promise((resolve) => setTimeout(resolve, 0));
+
+      const rootRect = root.getBoundingClientRect();
+      const pxToPt = rootRect.width > 10 ? format.contentWidth / rootRect.width : ptPerPx;
+      const sheetTop = rootRect.top;
+      const toX = (px) => format.marginX + (px - rootRect.left) * pxToPt;
+      /* jsPDF counts a page from its top-left corner, so a place on the sheet
+         is a place on the page: one scale, one offset, no flip. */
+      const fromTop = (py, pageTop) => format.marginY + (py - pageTop) * pxToPt;
+
+      const lines = pdfMeasureLines(root);
+      const blocks = pdfMeasureBlocks(root);
+      const maths = pdfMeasureMath(root);
+      const figures = pdfMeasurePictures(root);
+      const markers = pdfMeasureListMarkers(root, lines);
+
+      /* The first row of a table is its header (the sheet paints it that way).
+         When the table runs on to another page, that row is drawn again at the
+         top of the page and the body starts below it. */
+      const tableHeads = [];
+      Array.from(root.querySelectorAll('table.doc-table')).forEach((table) => {
+        const row = table.querySelector('tr');
+        if (!row || !row.querySelector('td, th')) return;
+        const rect = row.getBoundingClientRect();
+        const headLines = lines.filter((line) => row.contains(line.el));
+        if (!headLines.length || rect.height < 1) return;
+        tableHeads.push({
+          table,
+          row,
+          top: rect.top,
+          height: rect.height,
+          lines: headLines,
+          blocks: blocks.filter((block) => row.contains(block.el))
+        });
+      });
+      const headOf = (el) => tableHeads.find((head) => head.table.contains(el) && !head.row.contains(el)) || null;
+
+      /* Every mark gets a place on a page. A mark inside a table row, a
+         figure or a formula block travels with that block. */
+      const units = [];
+      const unitOf = new Map();
+      /* Bands, cells and rules are paint only: they never move a page break.
+         A band that crosses a page edge (the contents panel, a long table) is
+         cut to each page it crosses. A cell of a kept block (a table row, a
+         figure, a formula) travels with that block instead. */
+      const bands = [];
+      const attach = (item) => {
+        const el = item.el ? pdfKeepUnit(item.el, root, usablePx) : null;
+        if (!el && item.rect && (item.fill || item.sides)) {
+          item.band = true;
+          bands.push(item);
+          return;
+        }
+        let unit = null;
+        if (el) {
+          unit = unitOf.get(el);
+          if (!unit) {
+            const rect = el.getBoundingClientRect();
+            unit = { top: rect.top, bottom: rect.bottom };
+            unitOf.set(el, unit);
+            units.push(unit);
+          }
+        } else {
+          /* A line, a marker or a picture that is not inside a kept block
+             takes the pages by itself. */
+          const rect = item.unitRect || item.rect || item;
+          unit = { top: rect.top, bottom: rect.bottom };
+          units.push(unit);
+        }
+        unit.items = unit.items || [];
+        unit.items.push(item);
+        return unit;
+      };
+      lines.forEach(attach);
+      blocks.forEach(attach);
+      maths.forEach(attach);
+      figures.forEach(attach);
+      markers.forEach(attach);
+
+      units.sort((a, b) => a.top - b.top || a.bottom - b.bottom);
+      let page = 1;
+      let pageTop = sheetTop;
+      let pageShift = 0;
+      const pageTops = [sheetTop];
+      const pageShifts = [0];
+      units.forEach((unit) => {
+        const startsLow = unit.top - pageTop > 2;
+        if (unit.bottom - pageTop + pageShift > usablePx + 0.5 && startsLow) {
+          page += 1;
+          pageTop = unit.top;
+          pageShift = 0;
+          /* A page that starts in the body of a table gets room for the row
+             of headings that is drawn again at its top. */
+          const first = unit.items && unit.items[0] && unit.items[0].el ? unit.items[0].el : null;
+          const head = first ? headOf(first) : null;
+          if (head && head.height <= usablePx * 0.4) {
+            const headHere = unit.items.some((item) => head.lines.indexOf(item) >= 0);
+            if (!headHere) pageShift = head.height;
+          }
+          pageTops.push(pageTop);
+          pageShifts.push(pageShift);
+        }
+        unit.page = page;
+        unit.pageTop = pageTop;
+        unit.pageShift = pageShift;
+        unit.items.forEach((item) => {
+          item.page = page;
+          item.pageTop = pageTop;
+          item.pageShift = pageShift;
+        });
+      });
+      const pageCount = Math.max(1, page);
+
+      /* The pages where a table runs on: the header row is drawn again there. */
+      const headerCopies = new Map();
+      tableHeads.forEach((head) => {
+        const tableLines = lines.filter((line) => head.table.contains(line.el));
+        if (!tableLines.length) return;
+        const firstPage = Math.min.apply(null, head.lines.map((line) => line.page));
+        const lastPage = Math.max.apply(null, tableLines.map((line) => line.page));
+        for (let index = firstPage + 1; index <= lastPage; index += 1) {
+          const body = tableLines.some((line) => line.page === index && !head.row.contains(line.el));
+          if (!body) continue;
+          if (!headerCopies.has(index)) headerCopies.set(index, []);
+          headerCopies.get(index).push(head);
+        }
+      });
+
+      /* The faces that the page really uses, embedded once each. */
+      const faces = new Map();
+      const needFace = (style) => {
+        const face = pdfFaceFor(style);
+        faces.set(face.file, face);
+        return face;
+      };
+      lines.forEach((line) => line.words.forEach((word) => {
+        word.face = needFace(word.style);
+        word.ink = pdfColorOf(word.style.color) || [17, 24, 39];
+        word.sizePt = word.style.size * pxToPt;
+        word.baseline = word.top + word.style.ascent;
+      }));
+      const markerFace = needFace({ size: 11.5, weight: 400, italic: false, family: 'Palatino', kind: 'serif' });
+
+      const JsPdf = JsPDF;
+      const doc = new JsPdf({ unit: 'pt', format: format.key, orientation: 'portrait', compress: true });
+      const embedded = await Promise.all(Array.from(faces.keys()).map((file) => pdfLoadFace(file).then((data) => ({ file, data }))));
+      embedded.forEach((entry) => {
+        if (!entry.data) return;
+        const face = faces.get(entry.file);
+        doc.addFileToVFS(entry.file, entry.data);
+        doc.addFont(entry.file, face.family, face.style);
+      });
+
       doc.setProperties({
-        title: pdfSafeText(meta.title || 'Untitled Document'),
-        author: pdfSafeText(meta.author || ''),
-        creator: 'SciDocs'
+        title: meta && meta.title ? pdfSafeText(String(meta.title).replace(/<[^>]*>/g, '')) : 'SciDocs document',
+        creator: 'SciDocs',
+        subject: 'Exported from SciDocs'
       });
-    }
 
-    /* Formulas and figure sizes are measured in the live preview DOM. */
-    const mathImages = new Map();
-    const mathCache = new Map();
-    for (const el of Array.from(paper.querySelectorAll('.katex'))) {
-      const tex = mathTexOf(el);
-      if (!tex) continue;
-      const display = !!el.closest('.eq-body');
-      const box = el.getBoundingClientRect();
-      if (!box.width) continue;
-      const widthPt = Math.max(4, box.width * scale);
-      const key = (display ? 'D|' : 'I|') + tex + '|' + Math.round(widthPt * 10);
-      let entry = mathCache.get(key);
-      if (entry === undefined) {
-        const probe = mathJax.tex2svg(tex, { display }).querySelector('svg');
-        const heightPt = Math.max(4, widthPt * (probe ? svgAspect(probe) : 0.36));
-        entry = await rasterizeMath(mathJax, tex, display, widthPt, heightPt);
-        entry = entry ? { data: entry, width: widthPt, height: heightPt } : null;
-        mathCache.set(key, entry);
-      }
-      if (entry) {
-        const baseline = baselineProbe(el);
-        mathImages.set(el, {
-          data: entry.data,
-          width: entry.width,
-          height: entry.height,
-          descent: Math.max(0, Math.min(entry.height, (box.bottom - baseline) * scale))
+      const byPage = (list) => {
+        const map = new Map();
+        list.forEach((item) => {
+          const key = item.page || 1;
+          if (!map.has(key)) map.set(key, []);
+          map.get(key).push(item);
         });
-      }
-    }
-
-    const imageMetrics = new Map();
-    for (const img of Array.from(paper.querySelectorAll('img'))) {
-      const src = img.getAttribute('src') || '';
-      if (!src.startsWith('data:image/')) continue;
-      const size = await measureImage(src);
-      if (size) imageMetrics.set(img, size);
-    }
-
-    const PAGE = PDF_PAGE;
-    const LEFT = PAGE.margin;
-    const WIDTH = PAGE.width - PAGE.margin * 2;
-    const BOTTOM = PAGE.height - PAGE.margin - PAGE.footer;
-    const state = { y: PAGE.margin };
-    let pendingMarker = null;
-    let pendingPrefix = null;
-
-    function nextPage() {
-      doc.addPage();
-      state.y = PAGE.margin;
-      pendingMarker = null;
-    }
-
-    function ensureSpace(height) {
-      if (state.y + height > BOTTOM) nextPage();
-    }
-
-    function blank(amount) {
-      if (!(amount > 0)) return;
-      if (state.y > PAGE.margin + 0.5) state.y += amount;
-    }
-
-    function applyStyle(style) {
-      doc.setFont(style.family, style.fontStyle);
-      doc.setFontSize(style.size);
-      doc.setTextColor(style.color[0], style.color[1], style.color[2]);
-    }
-
-    function widthOf(text, style) {
-      applyStyle(style);
-      return doc.getTextWidth(text);
-    }
-
-    function drawText(text, style, x, y) {
-      if (!text) return;
-      applyStyle(style);
-      doc.text(text, x, y);
-    }
-
-    function drawMath(entry, x, baseline) {
-      const top = baseline + entry.descent - entry.height;
-      doc.addImage(entry.data, 'PNG', x, top, entry.width, entry.height);
-    }
-
-    /* ---- inline content --------------------------------------------- */
-
-    function atomsFor(el) {
-      const atoms = [];
-      const walk = (node, style) => {
-        for (const child of node.childNodes) {
-          if (child.nodeType === 3) {
-            const raw = pdfSafeText(child.nodeValue.replace(/\s+/g, ' '));
-            if (!raw) continue;
-            atoms.push({ kind: 'text', text: raw, style });
-            continue;
-          }
-          if (child.nodeType !== 1) continue;
-          const tag = child.tagName.toLowerCase();
-          if (tag === 'br') {
-            atoms.push({ kind: 'break' });
-            continue;
-          }
-          if (child.classList.contains('katex')) {
-            const entry = mathImages.get(child);
-            if (entry) atoms.push({ kind: 'math', entry });
-            else {
-              const fallback = pdfSafeText(mathTexOf(child));
-              if (fallback) atoms.push({ kind: 'text', text: fallback, style });
-            }
-            continue;
-          }
-          if (tag === 'img') continue;
-          const next = pdfStyleOf(getComputedStyle(child), scale);
-          if (tag === 'sup') next.rise = (style.rise || 0) + next.size * 0.34;
-          if (tag === 'sub') next.rise = (style.rise || 0) - next.size * 0.16;
-          if (child.classList.contains('doc-qed')) {
-            atoms.push({ kind: 'qed', style: next });
-            continue;
-          }
-          walk(child, next);
-          /* the heading number is separated from its title by a margin */
-          if (child.classList.contains('doc-h-num')) {
-            atoms.push({ kind: 'text', text: ' ', style: next });
-          }
-        }
+        return map;
       };
-      walk(el, pdfStyleOf(getComputedStyle(el), scale));
-      return atoms;
-    }
+      const blocksByPage = byPage(blocks.filter((block) => !block.band));
+      const mathsByPage = byPage(maths);
+      const figuresByPage = byPage(figures);
+      const linesByPage = byPage(lines);
+      const markersByPage = byPage(markers);
 
-    function inlineWidth(atoms) {
-      let total = 0;
-      atoms.forEach((atom) => {
-        if (atom.kind === 'text') total += widthOf(atom.text, atom.style);
-        else if (atom.kind === 'math') total += atom.entry.width;
-        else if (atom.kind === 'qed') total += widthOf('∎', atom.style) || 4;
-      });
-      return total;
-    }
+      /* Formulas are drawn before the pages are written: each one is a
+         picture, and a picture cannot be added inside a half-written page
+         list as easily as text. */
+      const mathPictures = new Map();
+      for (const entry of maths) {
+        const wPt = entry.rect.width * pxToPt;
+        const hPt = entry.rect.height * pxToPt;
+        const picture = await pdfRasterMath(entry.el, PDF_MATH_SCALE);
+        if (picture) mathPictures.set(entry, { picture, wPt, hPt });
+      }
 
-    function tokensFor(atoms) {
-      const tokens = [];
-      atoms.forEach((atom) => {
-        if (atom.kind === 'break') {
-          tokens.push({ type: 'break' });
-          return;
-        }
-        if (atom.kind === 'math') {
-          tokens.push({ type: 'word', parts: [{ atom, text: '', width: atom.entry.width }] });
-          return;
-        }
-        if (atom.kind === 'qed') {
-          tokens.push({ type: 'word', parts: [{ atom, text: '', width: 5 }] });
-          return;
-        }
-        atom.text.split(/( +)/).forEach((piece) => {
-          if (!piece) return;
-          if (/^ +$/.test(piece)) {
-            tokens.push({ type: 'space', width: widthOf(' ', atom.style) });
-          } else {
-            tokens.push({ type: 'word', parts: [{ atom, text: piece, width: widthOf(piece, atom.style) }] });
+      /* One line of words at the browser's own places, each with a space in
+         front of it so a copy of the page keeps its spaces. */
+      const drawWords = (line, yOf) => {
+        line.words.forEach((word, index) => {
+          let spaceWidth = 0;
+          if (index > 0) {
+            doc.setFont(word.face.family, word.face.style);
+            doc.setFontSize(word.sizePt);
+            spaceWidth = doc.getStringUnitWidth(' ') * word.sizePt;
           }
-        });
-      });
-      return tokens;
-    }
-
-    function splitOverlong(tokens, width) {
-      const out = [];
-      tokens.forEach((token) => {
-        if (token.type !== 'word' || token.parts.length !== 1) {
-          out.push(token);
-          return;
-        }
-        const part = token.parts[0];
-        /* Formulas and the QED mark have no text to split; pass them through. */
-        if (part.atom.kind !== 'text') {
-          out.push(token);
-          return;
-        }
-        let chunk = '';
-        let chunkWidth = 0;
-        Array.from(part.text).forEach((ch) => {
-          const w = widthOf(ch, part.atom.style);
-          if (chunk && chunkWidth + w > width) {
-            out.push({ type: 'word', parts: [{ atom: part.atom, text: chunk, width: chunkWidth }] });
-            out.push({ type: 'break' });
-            chunk = '';
-            chunkWidth = 0;
-          }
-          chunk += ch;
-          chunkWidth += w;
-        });
-        if (chunk) out.push({ type: 'word', parts: [{ atom: part.atom, text: chunk, width: chunkWidth }] });
-      });
-      return out;
-    }
-
-    function layoutLines(atoms, width) {
-      const tokens = splitOverlong(tokensFor(atoms), width);
-      const lines = [];
-      let line = { parts: [], width: 0, gaps: 0 };
-      let space = 0;
-
-      const flush = () => {
-        lines.push(line);
-        line = { parts: [], width: 0, gaps: 0 };
-        space = 0;
-      };
-
-      tokens.forEach((token) => {
-        if (token.type === 'break') {
-          flush();
-          return;
-        }
-        if (token.type === 'space') {
-          if (line.parts.length) space = Math.max(space, token.width);
-          return;
-        }
-        const wordWidth = token.parts.reduce((sum, part) => sum + part.width, 0);
-        if (line.parts.length && line.width + space + wordWidth > width + 0.2) flush();
-        if (line.parts.length && space) {
-          line.parts.push({ space });
-          line.width += space;
-          line.gaps += 1;
-          space = 0;
-        }
-        token.parts.forEach((part) => {
-          line.parts.push(part);
-          line.width += part.width;
-        });
-      });
-      flush();
-      return lines;
-    }
-
-    function drawLines(lines, options) {
-      const align = options.align || 'left';
-      const justify = !!options.justify;
-      const lineHeight = options.lineHeight || 12;
-      lines.forEach((line, index) => {
-        ensureSpace(lineHeight);
-        const top = state.y;
-        if (options.band) {
-          doc.setFillColor(options.band[0], options.band[1], options.band[2]);
-          doc.rect(options.x - 6, top, options.width + 12, lineHeight, 'F');
-        }
-        if (options.bar) {
-          doc.setFillColor(options.bar[0], options.bar[1], options.bar[2]);
-          doc.rect(options.x - 6, top, 2, lineHeight, 'F');
-        }
-        let x = options.x;
-        if (align === 'center') x += (options.width - line.width) / 2;
-        else if (align === 'right') x += options.width - line.width;
-        const baseline = top + lineHeight * 0.72;
-        if (pendingMarker && index === 0) {
-          drawText(pendingMarker.text, pendingMarker.style, pendingMarker.x, baseline);
-          pendingMarker = null;
-        }
-        const extra = justify && index < lines.length - 1 && line.gaps > 0
-          ? Math.max(0, (options.width - line.width) / line.gaps)
-          : 0;
-        line.parts.forEach((part) => {
-          if (part.space) {
-            x += part.space + extra;
+          const x = toX(word.left);
+          /* A word must stay inside the text block: a rounding error at the
+             right margin must not push it over the edge. */
+          if (x + doc.getStringUnitWidth(word.text) * word.sizePt > format.width - format.marginX + 1) {
             return;
           }
-          const atom = part.atom;
-          if (atom.kind === 'text') {
-            drawText(part.text, atom.style, x, baseline + atom.style.rise);
-          } else if (atom.kind === 'math') {
-            drawMath(atom.entry, x, baseline);
-          } else if (atom.kind === 'qed') {
-            doc.setFillColor(79, 70, 229);
-            doc.rect(x, baseline - 4, 4.4, 4.4, 'F');
-          }
-          x += part.width;
+          pdfWriteWord(doc, word, x, yOf(word), word.sizePt, spaceWidth);
         });
-        state.y = top + lineHeight;
-      });
-    }
-
-    function layoutParagraph(el, box, options) {
-      const cs = getComputedStyle(el);
-      let atoms = atomsFor(el);
-      if (pendingPrefix) {
-        atoms = pendingPrefix.concat(atoms);
-        pendingPrefix = null;
-      }
-      if (!atoms.length) return;
-      const style = pdfStyleOf(cs, scale);
-      const lineHeight = pdfLineHeight(cs, style);
-      const lines = layoutLines(atoms, box.width);
-      const align = (options && options.align) || (/center/.test(cs.textAlign) ? 'center' : /right/.test(cs.textAlign) ? 'right' : 'left');
-      const justify = !options && /justify/.test(cs.textAlign);
-      drawLines(lines, {
-        x: box.x,
-        width: box.width,
-        align,
-        justify,
-        lineHeight,
-        band: box.band,
-        bar: box.bar
-      });
-      blank((parseFloat(cs.marginBottom) || 0) * scale);
-    }
-
-    /* ---- block elements --------------------------------------------- */
-
-    function layoutHeading(el, box) {
-      const cs = getComputedStyle(el);
-      const atoms = atomsFor(el);
-      if (!atoms.length) return;
-      const style = pdfStyleOf(cs, scale);
-      const lineHeight = pdfLineHeight(cs, style);
-      const lines = layoutLines(atoms, box.width);
-      const before = (state.y > PAGE.margin + 0.5 ? Math.max(8, (parseFloat(cs.marginTop) || 0) * scale) : 0);
-      ensureSpace(before + lines.length * lineHeight + lineHeight * 1.6);
-      state.y += before;
-      drawLines(lines, { x: box.x, width: box.width, lineHeight, align: 'left' });
-      if (el.classList.contains('doc-h2') || (parseFloat(cs.borderBottomWidth) || 0) > 0) {
-        doc.setDrawColor(203, 213, 225);
-        doc.setLineWidth(0.6);
-        doc.line(box.x, state.y + 1.5, box.x + box.width, state.y + 1.5);
-        state.y += 3;
-      }
-      blank(Math.max(3, (parseFloat(cs.marginBottom) || 0) * scale * 0.7));
-    }
-
-    function layoutEquation(el, box) {
-      const katex = el.querySelector('.eq-body .katex') || el.querySelector('.katex');
-      const entry = katex ? mathImages.get(katex) : null;
-      const numberEl = el.querySelector('.eq-number');
-      const number = numberEl ? pdfSafeText(numberEl.textContent.trim()) : '';
-      const numberWidth = number ? 26 : 0;
-      const available = box.width - numberWidth;
-      if (!entry) {
-        const atoms = atomsFor(el);
-        if (!atoms.length) return;
-        const lines = layoutLines(atoms, box.width);
-        drawLines(lines, { x: box.x, width: box.width, lineHeight: 14, align: 'center' });
-        blank(8);
-        return;
-      }
-      let width = entry.width;
-      let height = entry.height;
-      if (width > available) {
-        const shrink = available / width;
-        width *= shrink;
-        height *= shrink;
-      }
-      state.y += 5;
-      ensureSpace(height + 10);
-      const x = box.x + (available - width) / 2;
-      doc.addImage(entry.data, 'PNG', x, state.y, width, height);
-      if (number) {
-        const style = pdfStyleOf(getComputedStyle(numberEl), scale);
-        drawText(number, style, box.x + box.width - widthOf(number, style), state.y + height * 0.62);
-      }
-      state.y += height + 9;
-    }
-
-    function layoutFigureMedia(el, box, caption) {
-      const imgEl = el.querySelector('img');
-      if (!imgEl) return;
-      const src = imgEl.getAttribute('src') || '';
-      if (!src.startsWith('data:image/')) return;
-      const size = imageMetrics.get(imgEl);
-      if (!size || !size.w) return;
-      const inline = /width:\s*([\d.]+)%/.exec(imgEl.getAttribute('style') || '');
-      let width = inline
-        ? (parseFloat(inline[1]) / 100) * box.width
-        : Math.min(size.w * scale, box.width);
-      width = Math.max(24, Math.min(width, box.width));
-      let height = width * (size.h / size.w);
-      const limit = (BOTTOM - PAGE.margin) * 0.8;
-      if (height > limit) {
-        width *= limit / height;
-        height = limit;
-      }
-      /* Reserve room for the caption so it never separates from the image */
-      let reserve = 0;
-      if (caption) {
-        const captionCs = getComputedStyle(caption);
-        const captionStyle = pdfStyleOf(captionCs, scale);
-        const captionLines = layoutLines(atomsFor(caption), box.width);
-        reserve = Math.min(140, captionLines.length * pdfLineHeight(captionCs, captionStyle) + 7);
-      }
-      ensureSpace(height + 8 + reserve);
-      doc.addImage(src, /^data:image\/jpe?g/.test(src) ? 'JPEG' : 'PNG',
-        box.x + (box.width - width) / 2, state.y, width, height);
-      state.y += height + 7;
-    }
-
-    function layoutFigurePlaceholder(el, box) {
-      const text = pdfSafeText(el.textContent.replace(/\s+/g, ' ').trim());
-      const height = 54;
-      state.y += 4;
-      ensureSpace(height + 8);
-      doc.setDrawColor(203, 213, 225);
-      doc.setLineWidth(0.6);
-      doc.setLineDashPattern([3, 3], 0);
-      doc.rect(box.x, state.y, box.width, height, 'S');
-      doc.setLineDashPattern([], 0);
-      const style = pdfStyleOf(getComputedStyle(el), scale);
-      style.color = [100, 116, 139];
-      doc.setFont(style.family, style.fontStyle);
-      doc.setFontSize(style.size);
-      doc.text(text, box.x + box.width / 2, state.y + height / 2 + style.size * 0.35, {
-        align: 'center',
-        maxWidth: box.width - 16
-      });
-      state.y += height + 8;
-    }
-
-    function layoutFigure(el, box) {
-      Array.from(el.children).forEach((child) => {
-        const cls = child.classList;
-        if (cls.contains('doc-figure-media')) layoutFigureMedia(child, box, el.querySelector('figcaption'));
-        else if (cls.contains('doc-figure-box')) layoutFigurePlaceholder(child, box);
-        else if (child.tagName.toLowerCase() === 'figcaption') layoutCaption(child, box);
-        else layoutBlock(child, box);
-      });
-      blank(8);
-    }
-
-    function layoutCaption(el, box) {
-      const cs = getComputedStyle(el);
-      const atoms = atomsFor(el);
-      if (!atoms.length) return;
-      const style = pdfStyleOf(cs, scale);
-      const lines = layoutLines(atoms, box.width);
-      drawLines(lines, { x: box.x, width: box.width, lineHeight: pdfLineHeight(cs, style), align: 'center' });
-      blank(7);
-    }
-
-    function layoutTable(el, box) {
-      const rows = Array.from(el.rows || []);
-      if (!rows.length) return;
-      const padX = 5;
-      const padY = 4;
-      const grid = rows.map((row) => Array.from(row.cells).map((cell) => {
-        const cs = getComputedStyle(cell);
-        const atoms = atomsFor(cell);
-        return {
-          atoms,
-          style: pdfStyleOf(cs, scale),
-          lineHeight: pdfLineHeight(cs, pdfStyleOf(cs, scale)),
-          span: Math.max(1, cell.colSpan || 1),
-          align: cell.classList.contains('ta-c') ? 'center' : cell.classList.contains('ta-r') ? 'right' : 'left'
-        };
-      }));
-      const columns = grid.reduce((max, row) => Math.max(max, row.reduce((n, cell) => n + cell.span, 0)), 1);
-      const natural = new Array(columns).fill(40);
-      grid.forEach((row) => {
-        let col = 0;
-        row.forEach((cell) => {
-          if (cell.span === 1) natural[col] = Math.max(natural[col], inlineWidth(cell.atoms) + padX * 2);
-          col += cell.span;
-        });
-      });
-      let widths = natural.slice();
-      const total = widths.reduce((sum, w) => sum + w, 0);
-      if (total > box.width) {
-        const shrink = box.width / total;
-        widths = widths.map((w) => Math.max(26, w * shrink));
-      }
-      let tableWidth = widths.reduce((sum, w) => sum + w, 0);
-      if (tableWidth > box.width) {
-        widths = widths.map((w) => w * (box.width / tableWidth));
-        tableWidth = box.width;
-      }
-
-      /* Measure every row before drawing so the table and its caption stay
-         on the same page whenever they fit together. */
-      const cellWidths = grid.map((row, rowIndex) => row.map((cell, index) => {
-        let width = 0;
-        for (let span = 0; span < cell.span; span += 1) width += widths[Math.min(widths.length - 1, index + span)] || widths[widths.length - 1];
-        cell.boxWidth = Math.max(12, width - padX * 2);
-        return width;
-      }));
-      const cellLines = grid.map((row) => row.map((cell) => layoutLines(cell.atoms, cell.boxWidth)));
-      const rowHeights = cellLines.map((lines, rowIndex) => Math.max(
-        12,
-        ...lines.map((cellRow, index) => cellRow.length * grid[rowIndex][index].lineHeight + padY * 2)
-      ));
-      const tableHeight = rowHeights.reduce((sum, value) => sum + value, 0);
-      if (tableHeight + 28 <= BOTTOM - PAGE.margin && state.y + 4 + tableHeight + 28 > BOTTOM) nextPage();
-      state.y += 4;
-      grid.forEach((row, rowIndex) => {
-        const rowHeight = rowHeights[rowIndex];
-        ensureSpace(rowHeight);
-        const top = state.y;
-        let x = box.x;
-        row.forEach((cell, index) => {
-          const width = cellWidths[rowIndex][index];
-          if (rowIndex === 0) {
-            doc.setFillColor(241, 245, 249);
-            doc.rect(x, top, width, rowHeight, 'F');
-          }
-          doc.setDrawColor(203, 213, 225);
-          doc.setLineWidth(0.5);
-          doc.rect(x, top, width, rowHeight, 'S');
-          const lines = cellLines[rowIndex][index];
-          lines.forEach((line, lineIndex) => {
-            const baseline = top + padY + lineIndex * cell.lineHeight + cell.lineHeight * 0.72;
-            let lineX = x + padX;
-            if (cell.align === 'center') lineX = x + (width - line.width) / 2;
-            else if (cell.align === 'right') lineX = x + width - padX - line.width;
-            line.parts.forEach((part) => {
-              if (part.space) {
-                lineX += part.space;
-                return;
-              }
-              if (part.atom.kind === 'text') drawText(part.text, part.atom.style, lineX, baseline + part.atom.style.rise);
-              else if (part.atom.kind === 'math') drawMath(part.atom.entry, lineX, baseline);
-              lineX += part.width;
-            });
-          });
-          x += width;
-        });
-        state.y = top + rowHeight;
-      });
-      state.y += 6;
-    }
-
-    function layoutList(el, box) {
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'dl') {
-        Array.from(el.children).forEach((child) => {
-          if (child.tagName.toLowerCase() === 'dt') {
-            const cs = getComputedStyle(child);
-            const atoms = atomsFor(child);
-            const style = pdfStyleOf(cs, scale);
-            drawLines(layoutLines(atoms, box.width), { x: box.x, width: box.width, lineHeight: pdfLineHeight(cs, style) });
-          } else {
-            layoutBlocks(child, { x: box.x + 14, width: box.width - 14, band: box.band, bar: box.bar });
-          }
-        });
-        blank(6);
-        return;
-      }
-      const ordered = tag === 'ol';
-      Array.from(el.children).forEach((item, index) => {
-        if (item.tagName.toLowerCase() !== 'li') return;
-        const markerText = ordered ? (index + 1) + '.' : '•';
-        const markerStyle = pdfStyleOf(getComputedStyle(item), scale);
-        markerStyle.color = [79, 70, 229];
-        const markerWidth = widthOf(markerText + '  ', markerStyle);
-        const inner = { x: box.x + markerWidth, width: box.width - markerWidth, band: box.band, bar: box.bar };
-        pendingMarker = { text: markerText, x: box.x, style: markerStyle };
-        /* A list item holding only inline content has no element children, so
-           it must be drawn as a paragraph instead of a block container. */
-        const hasBlocks = Array.from(item.children).some((child) => PDF_BLOCK_TAGS.has(child.tagName.toLowerCase()));
-        if (hasBlocks) layoutBlocks(item, inner);
-        else layoutParagraph(item, inner);
-        /* An item that starts with a figure or a formula never draws a text
-           line, so the marker is simply dropped instead of leaking into the
-           next item. */
-        pendingMarker = null;
-        blank(2);
-      });
-      blank((parseFloat(getComputedStyle(el).marginBottom) || 0) * scale * 0.6);
-    }
-
-    function layoutCode(el, box) {
-      const cs = getComputedStyle(el);
-      const style = pdfStyleOf(cs, scale);
-      const padX = 7;
-      const padY = 5;
-      const innerWidth = box.width - padX * 2;
-      const raw = el.textContent.replace(/\t/g, '    ').replace(/\r\n?/g, '\n');
-      applyStyle(style);
-      const lines = [];
-      raw.split('\n').forEach((source) => {
-        let current = '';
-        Array.from(source).forEach((ch) => {
-          if (current && doc.getTextWidth(current + ch) > innerWidth) {
-            lines.push(current);
-            current = '';
-          }
-          current += ch;
-        });
-        lines.push(current);
-      });
-      const lineHeight = style.size * 1.45;
-      state.y += 4;
-      lines.forEach((line) => {
-        ensureSpace(lineHeight);
-        doc.setFillColor(248, 250, 252);
-        doc.rect(box.x, state.y, box.width, lineHeight, 'F');
-        doc.setDrawColor(203, 213, 225);
-        doc.setLineWidth(1.2);
-        doc.line(box.x, state.y, box.x, state.y + lineHeight);
-        drawText(line, style, box.x + padX, state.y + lineHeight * 0.74);
-        state.y += lineHeight;
-      });
-      state.y += 6;
-    }
-
-    function layoutRule(box) {
-      state.y += 8;
-      ensureSpace(4);
-      doc.setDrawColor(203, 213, 225);
-      doc.setLineWidth(0.6);
-      doc.line(box.x, state.y, box.x + box.width, state.y);
-      state.y += 8;
-    }
-
-    function layoutTitleBlock(el, box) {
-      Array.from(el.children).forEach((child) => {
-        const cs = getComputedStyle(child);
-        const atoms = atomsFor(child);
-        if (!atoms.length) return;
-        const style = pdfStyleOf(cs, scale);
-        const lines = layoutLines(atoms, box.width);
-        ensureSpace(lines.length * pdfLineHeight(cs, style) + 4);
-        drawLines(lines, { x: box.x, width: box.width, lineHeight: pdfLineHeight(cs, style), align: 'center' });
-        blank(4);
-      });
-      doc.setFillColor(99, 102, 241);
-      doc.rect(box.x + box.width / 2 - 20, state.y + 2, 40, 2.2, 'F');
-      state.y += 20;
-    }
-
-    function layoutToc(el, box) {
-      Array.from(el.children).forEach((child) => {
-        if (child.tagName.toLowerCase() === 'ol') {
-          Array.from(child.children).forEach((item) => {
-            const level = (function () {
-              const match = /toc-([1-5])/.exec(item.className || '');
-              return match ? Number(match[1]) : 1;
-            })();
-            const cs = getComputedStyle(item);
-            const atoms = atomsFor(item);
-            const style = pdfStyleOf(cs, scale);
-            const indent = (level - 1) * 14;
-            drawLines(layoutLines(atoms, box.width - indent), {
-              x: box.x + indent,
-              width: box.width - indent,
-              lineHeight: pdfLineHeight(cs, style)
-            });
-          });
-          blank(8);
-          return;
-        }
-        const cs = getComputedStyle(child);
-        const atoms = atomsFor(child);
-        if (!atoms.length) return;
-        const style = pdfStyleOf(cs, scale);
-        drawLines(layoutLines(atoms, box.width), {
-          x: box.x,
-          width: box.width,
-          lineHeight: pdfLineHeight(cs, style),
-          align: 'center'
-        });
-        blank(4);
-      });
-    }
-
-    function layoutBox(el, box, options) {
-      const band = options.band;
-      const bar = options.bar;
-      const inner = {
-        x: box.x + (options.pad || 0),
-        width: box.width - (options.pad || 0) * 2,
-        band,
-        bar
       };
-      if (options.title) {
-        const titleEl = el.querySelector(options.title);
-        if (titleEl) {
-          const cs = getComputedStyle(titleEl);
-          const atoms = atomsFor(titleEl);
-          const style = pdfStyleOf(cs, scale);
-          drawLines(layoutLines(atoms, inner.width), {
-            x: inner.x,
-            width: inner.width,
-            lineHeight: pdfLineHeight(cs, style),
-            align: 'center',
-            band,
-            bar
+
+      const drawPageDecor = (pageNumber) => {
+        const shift = pageShifts[pageNumber - 1] || 0;
+        /* A band, cut to this page. */
+        const bandTop = pageTops[pageNumber - 1] || sheetTop;
+        bands.forEach((block) => {
+          const top = Math.max(block.rect.top, bandTop);
+          const bottom = Math.min(block.rect.bottom, bandTop + usablePx - shift);
+          if (bottom - top < 0.5) return;
+          const x = toX(block.rect.left);
+          const y = fromTop(top + shift, bandTop);
+          const w = block.rect.width * pxToPt;
+          const h = (bottom - top) * pxToPt;
+          if (block.fill) {
+            doc.setFillColor(block.fill[0], block.fill[1], block.fill[2]);
+            doc.rect(x, y, w, h, 'F');
+          }
+          const firstPiece = Math.abs(top - block.rect.top) < 1;
+          const lastPiece = Math.abs(bottom - block.rect.bottom) < 1;
+          ['left', 'right'].concat(firstPiece ? ['top'] : []).concat(lastPiece ? ['bottom'] : []).forEach((side) => {
+            if (!block.sides[side]) return;
+            const color = block.colors[side] || [100, 116, 139];
+            const thickness = Math.max(0.4, block.widths[side] * pxToPt);
+            doc.setFillColor(color[0], color[1], color[2]);
+            if (side === 'top') doc.rect(x, y, w, thickness, 'F');
+            if (side === 'bottom') doc.rect(x, y + h - thickness, w, thickness, 'F');
+            if (side === 'left') doc.rect(x, y, thickness, h, 'F');
+            if (side === 'right') doc.rect(x + w - thickness, y, thickness, h, 'F');
           });
-          blank(4);
-        }
-      }
-      Array.from(el.children).forEach((child) => {
-        if (options.title && child.matches(options.title)) return;
-        if (options.skip && child.matches(options.skip)) return;
-        if (options.labelClass && child.classList.contains(options.labelClass)) {
-          pendingPrefix = atomsFor(child);
-          const style = pdfStyleOf(getComputedStyle(child), scale);
-          pendingPrefix.push({ kind: 'text', text: ' ', style });
-          return;
-        }
-        layoutBlock(child, inner);
-      });
-      blank(options.after === undefined ? 6 : options.after);
-    }
+        });
+        /* Bands and cells first, then the rules over them, so a cell never
+           hides its own border. */
+        (blocksByPage.get(pageNumber) || []).forEach((block) => {
+          if (!block.fill) return;
+          const x = toX(block.rect.left);
+          const y = fromTop(block.rect.top + shift, block.pageTop);
+          const w = block.rect.width * pxToPt;
+          const h = block.rect.height * pxToPt;
+          doc.setFillColor(block.fill[0], block.fill[1], block.fill[2]);
+          if (block.radius > 0.6) doc.roundedRect(x, y, w, h, block.radius * pxToPt, block.radius * pxToPt, 'F');
+          else doc.rect(x, y, w, h, 'F');
+        });
+        (blocksByPage.get(pageNumber) || []).forEach((block) => {
+          const sides = ['top', 'right', 'bottom', 'left'];
+          sides.forEach((side) => {
+            if (!block.sides[side]) return;
+            const color = block.colors[side] || [100, 116, 139];
+            const thickness = Math.max(0.4, block.widths[side] * pxToPt);
+            const x = toX(block.rect.left);
+            const y = fromTop(block.rect.top + shift, block.pageTop);
+            const w = block.rect.width * pxToPt;
+            const h = block.rect.height * pxToPt;
+            doc.setFillColor(color[0], color[1], color[2]);
+            if (side === 'top') doc.rect(x, y, w, thickness, 'F');
+            if (side === 'bottom') doc.rect(x, y + h - thickness, w, thickness, 'F');
+            if (side === 'left') doc.rect(x, y, thickness, h, 'F');
+            if (side === 'right') doc.rect(x + w - thickness, y, thickness, h, 'F');
+          });
+        });
+        (figuresByPage.get(pageNumber) || []).forEach((figure) => {
+          try {
+            doc.addImage(
+              figure.source,
+              /^data:image\/jpe?g/i.test(figure.source) ? 'JPEG' : 'PNG',
+              toX(figure.rect.left),
+              fromTop(figure.rect.top + shift, figure.pageTop),
+              figure.rect.width * pxToPt,
+              figure.rect.height * pxToPt,
+              undefined,
+              'MEDIUM'
+            );
+          } catch (_) {
+            /* an unreadable picture leaves the caption and the rest intact */
+          }
+        });
+        (mathsByPage.get(pageNumber) || []).forEach((entry) => {
+          const placed = mathPictures.get(entry);
+          if (!placed) return;
+          try {
+            doc.addImage(placed.picture, 'PNG', toX(entry.rect.left), fromTop(entry.rect.top + shift, entry.pageTop), placed.wPt, placed.hPt, undefined, 'MEDIUM');
+          } catch (_) {
+            /* an unreadable formula leaves the text around it intact */
+          }
+        });
+        /* A table that runs on to this page gets its row of headings again. */
+        (headerCopies.get(pageNumber) || []).forEach((head) => {
+          const top = pageTops[pageNumber - 1] || sheetTop;
+          const offset = top - head.top;
+          head.blocks.forEach((block) => {
+            const x = toX(block.rect.left);
+            const y = fromTop(block.rect.top + offset, top);
+            const w = block.rect.width * pxToPt;
+            const h = block.rect.height * pxToPt;
+            if (block.fill) {
+              doc.setFillColor(block.fill[0], block.fill[1], block.fill[2]);
+              doc.rect(x, y, w, h, 'F');
+            }
+            ['top', 'right', 'bottom', 'left'].forEach((side) => {
+              if (!block.sides[side]) return;
+              const color = block.colors[side] || [100, 116, 139];
+              const thickness = Math.max(0.4, block.widths[side] * pxToPt);
+              doc.setFillColor(color[0], color[1], color[2]);
+              if (side === 'top') doc.rect(x, y, w, thickness, 'F');
+              if (side === 'bottom') doc.rect(x, y + h - thickness, w, thickness, 'F');
+              if (side === 'left') doc.rect(x, y, thickness, h, 'F');
+              if (side === 'right') doc.rect(x + w - thickness, y, thickness, h, 'F');
+            });
+          });
+          head.lines.forEach((line) => {
+            drawWords(line, (word) => fromTop(word.baseline + offset, top));
+          });
+        });
+        (linesByPage.get(pageNumber) || []).forEach((line) => {
+          drawWords(line, (word) => fromTop(word.baseline + shift, line.pageTop));
+        });
+        (markersByPage.get(pageNumber) || []).forEach((marker) => {
+          const y = fromTop(marker.baseline + shift, marker.pageTop);
+          const x = toX(marker.left);
+          if (marker.kind === 'dot') {
+            doc.setFillColor(marker.ink[0], marker.ink[1], marker.ink[2]);
+            doc.circle(x, y + marker.sizePt * 0.3, Math.max(0.9, marker.sizePt * 0.16), 'F');
+          } else if (marker.kind === 'number') {
+            doc.setFont(markerFace.family, markerFace.style);
+            doc.setFontSize(marker.sizePt);
+            doc.setTextColor(marker.ink[0], marker.ink[1], marker.ink[2]);
+            doc.text(marker.text, x, y, { align: 'right' });
+          }
+        });
+      };
 
-    function layoutBlock(el, box) {
-      const tag = el.tagName.toLowerCase();
-      const cls = el.classList;
-      if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4' || tag === 'h5' || tag === 'h6' || cls.contains('doc-h')) {
-        layoutHeading(el, box);
-        return;
+      for (let index = 1; index <= pageCount; index += 1) {
+        if (index > 1) doc.addPage(format.key, 'portrait');
+        doc.setPage(index);
+        drawPageDecor(index);
       }
-      if (cls.contains('eq-block')) { layoutEquation(el, box); return; }
-      if (cls.contains('doc-titleblock')) { layoutTitleBlock(el, box); return; }
-      if (cls.contains('doc-toc')) { layoutToc(el, box); return; }
-      if (cls.contains('doc-theorem')) {
-        layoutBox(el, box, { band: [248, 250, 252], bar: [99, 102, 241], pad: 10, labelClass: 'doc-theorem-label' });
-        return;
-      }
-      if (cls.contains('doc-abstract')) {
-        layoutBox(el, box, { band: [248, 250, 252], bar: [226, 232, 240], pad: 12, title: '.doc-abstract-title' });
-        return;
-      }
-      if (cls.contains('doc-quote') || tag === 'blockquote') {
-        layoutBox(el, box, { bar: [203, 213, 225], pad: 12 });
-        return;
-      }
-      if (cls.contains('doc-table-wrap')) {
-        Array.from(el.children).forEach((child) => layoutBlock(child, box));
-        blank(6);
-        return;
-      }
-      if (tag === 'table') { layoutTable(el, box); return; }
-      if (cls.contains('doc-figure') || tag === 'figure') { layoutFigure(el, box); return; }
-      if (cls.contains('doc-figure-media')) { layoutFigureMedia(el, box); return; }
-      if (cls.contains('doc-figure-box')) { layoutFigurePlaceholder(el, box); return; }
-      if (cls.contains('doc-caption') || tag === 'figcaption') { layoutCaption(el, box); return; }
-      if (tag === 'ul' || tag === 'ol' || tag === 'dl') { layoutList(el, box); return; }
-      if (tag === 'pre') { layoutCode(el, box); return; }
-      if (tag === 'hr') { layoutRule(box); return; }
-      if (tag === 'p') { layoutParagraph(el, box); return; }
-      if (tag === 'nav' || tag === 'section' || cls.contains('doc-center') || cls.contains('doc-bibliography')) {
-        layoutBlocks(el, cls.contains('doc-center') ? { ...box, align: 'center' } : box);
-        blank(cls.contains('doc-bibliography') ? 2 : 4);
-        return;
-      }
-      if (tag === 'div' && (cls.length === 0 || cls.contains('doc-empty'))) {
-        layoutParagraph(el, box);
-        return;
-      }
-      const hasBlocks = Array.from(el.children).some((child) => PDF_BLOCK_TAGS.has(child.tagName.toLowerCase()));
-      if (hasBlocks) {
-        layoutBlocks(el, box);
-        return;
-      }
-      layoutParagraph(el, box);
-    }
 
-    function layoutBlocks(container, box) {
-      Array.from(container.children).forEach((child) => layoutBlock(child, box || { x: LEFT, width: WIDTH }));
-    }
-
-    layoutBlocks(paper, { x: LEFT, width: WIDTH });
-
-    /* Page numbers and a running title. */
-    const pages = doc.getNumberOfPages();
-    const title = meta && meta.title ? pdfSafeText(String(meta.title).replace(/<[^>]*>/g, '')) : '';
-    for (let index = 1; index <= pages; index += 1) {
-      doc.setPage(index);
+      /* Page numbers in the bottom margin, inside the printable area. */
       doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8.5);
-      doc.setTextColor(120, 130, 148);
-      doc.text(String(index), PAGE.width / 2, PAGE.height - PAGE.margin * 0.5, { align: 'center' });
-      if (title) {
-        doc.text(title.length > 60 ? title.slice(0, 57) + '...' : title, PAGE.margin, PAGE.height - PAGE.margin * 0.5);
+      doc.setFontSize(9);
+      doc.setTextColor(120, 128, 144);
+      for (let index = 1; index <= pageCount; index += 1) {
+        doc.setPage(index);
+        doc.text(String(index), format.width / 2, format.height - format.marginY + 14, { align: 'center' });
       }
-    }
+      doc.setPage(1);
 
-    return doc.output('blob');
+      return doc.output('blob');
+    } finally {
+      host.remove();
+    }
   }
 
-  async function exportPdf() {
+  /* Bullets and numbers of a list sit in the padding of the item, outside the
+     text the browser measures, so they are placed here: a dot for a bullet, a
+     number for an ordered item, lined up with the first line of the item. */
+  function pdfMeasureListMarkers(root, lines) {
+    const out = [];
+    if (!lines.length) return out;
+    const lineOf = (el) => {
+      let best = null;
+      lines.forEach((line) => {
+        if (line.el !== el) return;
+        if (!best || line.top < best.top) best = line;
+      });
+      return best;
+    };
+    Array.from(root.querySelectorAll('li')).forEach((li) => {
+      const parent = li.parentElement;
+      if (!parent) return;
+      const cs = getComputedStyle(li);
+      const rect = li.getBoundingClientRect();
+      if (rect.height < 1) return;
+      const listStyle = String(cs.listStyleType || getComputedStyle(parent).listStyleType || 'disc');
+      if (listStyle === 'none') return;
+      const ordered = parent.tagName.toLowerCase() === 'ol';
+      const first = lineOf(li);
+      const style = pdfStyleOf(cs);
+      const ink = pdfColorOf(cs.color) || [17, 24, 39];
+      const sizePx = style.size;
+      const top = first ? first.top : rect.top;
+      const baseline = first ? first.words[0].top + style.ascent : rect.top + sizePx;
+      const left = first ? first.left : rect.left;
+      if (ordered) {
+        const index = Array.prototype.indexOf.call(parent.children, li) + 1;
+        const start = Number(parent.getAttribute('start')) || Number(getComputedStyle(parent).counterReset) || 1;
+        out.push({
+          kind: 'number',
+          el: li,
+          rect,
+          top,
+          baseline,
+          left: left - sizePx * 0.35,
+          sizePt: sizePx * 0.75,
+          ink,
+          text: String(start + index - 1) + '.'
+        });
+      } else {
+        out.push({
+          kind: 'dot',
+          el: li,
+          rect,
+          top,
+          baseline,
+          left: left - sizePx * 0.55,
+          sizePt: sizePx * 0.75,
+          ink
+        });
+      }
+    });
+    return out;
+  }
+
+  /* The paper size Arav chose, kept in this browser. */
+  function pdfPaperChoice() {
+    const select = $('#pdfPaper');
+    if (select && PDF_FORMATS[select.value]) return select.value;
+    try {
+      const stored = localStorage.getItem(PDF_PAPER_KEY);
+      if (stored && PDF_FORMATS[stored]) return stored;
+    } catch (_) { /* ignore */ }
+    return 'a4';
+  }
+
+  function pdfRememberPaper(value) {
+    try {
+      localStorage.setItem(PDF_PAPER_KEY, value);
+    } catch (_) { /* ignore */ }
+  }
+
+  /* Exports the compiled document as a PDF in the chosen paper size. */
+  async function exportPdf(options) {
     if (!cm) return;
+    const opts = options && PDF_FORMATS[options.paper] ? options : { paper: pdfPaperChoice() };
     const button = $('#exportPdfBtn');
     const label = button ? button.querySelector('span') : null;
     const original = label ? label.textContent : 'Export PDF';
     const stage = $('#pdfStage');
+    const format = PDF_FORMATS[opts.paper] || PDF_FORMATS.a4;
 
     if (button) button.disabled = true;
     if (label) label.textContent = 'Rendering…';
 
     try {
       const result = compileDocument(cm.getValue());
-      stage.innerHTML = '<article class="paper">' + (result.html || '') + '</article>';
-      if (document.fonts && document.fonts.ready) {
-        try { await document.fonts.ready; } catch (_) { /* ignore */ }
-      }
+      stage.innerHTML = '<article class="paper"></article>';
+      const sheet = stage.firstElementChild;
+      sheet.innerHTML = result.html || '';
+      await typesetMath(stage, result.ctx && result.ctx.macros);
       const project = activeProject();
-      const filename = projectFileStem(project) + '.pdf';
-      const blob = await buildPdfBlob(stage.firstElementChild, result.meta);
+      const filename = projectFileStem(project) + (format.key === 'letter' ? '-letter' : '') + '.pdf';
+      const blob = await buildPdfBlob(sheet, result.meta, { paper: format.key });
       triggerDownload(blob, filename);
-      toast('PDF exported with selectable text, formulas and figures', 'success');
+      toast('PDF exported (' + format.label + ')', 'success');
     } catch (err) {
       console.error('SciDocs: PDF export failed', err);
       toast('PDF export failed — opening the print dialog instead.', 'warn');
@@ -7567,6 +7640,28 @@ Close with the main takeaway.
       stage.innerHTML = '';
       if (button) button.disabled = false;
       if (label) label.textContent = original;
+    }
+  }
+
+  /* Typesets the math of a rendered sheet the same way the preview does. */
+  async function typesetMath(root, macros) {
+    if (!window.renderMathInElement) return;
+    try {
+      window.renderMathInElement(root, {
+        delimiters: [
+          { left: '$$', right: '$$', display: true },
+          { left: '$', right: '$', display: false },
+          { left: '\\(', right: '\\)', display: false },
+          { left: '\\[', right: '\\]', display: true }
+        ],
+        throwOnError: false,
+        strict: false,
+        macros: Object.assign({}, MACROS, macros || {}),
+        preProcess: (math) => expandPhysicsMacros(math),
+        errorColor: '#DC2626'
+      });
+    } catch (err) {
+      console.warn('SciDocs: math could not be typeset for the export', err);
     }
   }
 
@@ -7994,7 +8089,7 @@ Close with the main takeaway.
 
   function registerOffline() {
     if (!('serviceWorker' in navigator) || !/^https?:$/.test(location.protocol)) return;
-    navigator.serviceWorker.register('./sw.js').catch((err) => {
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch((err) => {
       console.warn('SciDocs: offline cache could not be installed', err);
     });
   }

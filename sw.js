@@ -1,10 +1,10 @@
-/* SciDocs offline shell. Bump CACHE when app.js, styles.css or the shell changes. */
-const CACHE = 'scidocs-v1.3.9';
+/* SciDocs offline shell. Bump CACHE and the ?v= tags in index.html together. */
+const CACHE = 'scidocs-v1.3.13';
 const CORE = [
   './',
   './index.html',
-  './styles.css?v=1.3.9',
-  './app.js?v=1.3.9',
+  './styles.css?v=1.3.13',
+  './app.js?v=1.3.13',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png'
@@ -32,6 +32,13 @@ const CDN = [
   'https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap'
 ];
 
+function put(request, response) {
+  if (!response) return;
+  if (!(response.ok || response.type === 'opaque')) return;
+  const copy = response.clone();
+  caches.open(CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
+}
+
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE)
@@ -56,34 +63,38 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET') return;
 
   const url = new URL(request.url);
+  const sameOrigin = url.origin === self.location.origin;
 
-  if (request.mode === 'navigate') {
+  /* Files of this app: ask the network first, so a new build shows at once.
+     The saved copy answers only when the network is not there (offline). */
+  if (sameOrigin) {
     event.respondWith(
-      fetch(request)
+      fetch(request, { cache: 'no-cache' })
         .then((response) => {
           if (response && response.ok) {
-            caches.open(CACHE).then((cache) => cache.put('./index.html', response.clone()));
+            const key = request.mode === 'navigate' ? './index.html' : request;
+            put(key, response);
           }
           return response;
         })
-        .catch(() => caches.match('./index.html'))
+        .catch(() => caches.match(request)
+          .then((cached) => cached || caches.match('./index.html'))
+          .then((cached) => cached || Response.error()))
     );
     return;
   }
 
-  const sameOrigin = url.origin === self.location.origin;
+  /* Other sites (the CDN engines and fonts): the saved copy first. */
   const runtimeCdn = /(^|\.)jsdelivr\.net$/.test(url.hostname) ||
     /(^|\.)googleapis\.com$/.test(url.hostname) ||
     /(^|\.)gstatic\.com$/.test(url.hostname);
-  if (!sameOrigin && !runtimeCdn) return;
+  if (!runtimeCdn) return;
 
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
       return fetch(request).then((response) => {
-        if (response && (response.ok || response.type === 'opaque')) {
-          caches.open(CACHE).then((cache) => cache.put(request, response.clone()));
-        }
+        put(request, response);
         return response;
       });
     })
