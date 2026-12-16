@@ -6732,6 +6732,46 @@ Close with the main takeaway.
   };
   const PDF_FONT_DIR = '/fonts/';
 
+  /* The faces KaTeX draws a formula with, bundled with the paper faces so an
+     inline formula can be written as real text in the PDF: the same letter
+     shapes the preview shows, and every Greek letter and math sign. */
+  const PDF_MATH_FACES = {
+    KaTeX_Main: {
+      regular: { family: 'SciDocsMathMain', style: 'normal', file: 'KaTeX_Main-Regular.ttf' },
+      bold: { family: 'SciDocsMathMain', style: 'bold', file: 'KaTeX_Main-Bold.ttf' },
+      italic: { family: 'SciDocsMathMain', style: 'italic', file: 'KaTeX_Main-Italic.ttf' }
+    },
+    KaTeX_Math: {
+      regular: { family: 'SciDocsMathItalic', style: 'normal', file: 'KaTeX_Math-Italic.ttf' },
+      bold: { family: 'SciDocsMathItalic', style: 'bold', file: 'KaTeX_Math-BoldItalic.ttf' },
+      italic: { family: 'SciDocsMathItalic', style: 'normal', file: 'KaTeX_Math-Italic.ttf' }
+    },
+    KaTeX_Size1: { regular: { family: 'SciDocsMathSize', style: 'normal', file: 'KaTeX_Size1-Regular.ttf' } },
+    KaTeX_Size2: { regular: { family: 'SciDocsMathSize', style: 'normal', file: 'KaTeX_Size2-Regular.ttf' } },
+    KaTeX_Size3: { regular: { family: 'SciDocsMathSize', style: 'normal', file: 'KaTeX_Size3-Regular.ttf' } },
+    KaTeX_Size4: { regular: { family: 'SciDocsMathSize', style: 'normal', file: 'KaTeX_Size4-Regular.ttf' } },
+    KaTeX_AMS: { regular: { family: 'SciDocsMathAMS', style: 'normal', file: 'KaTeX_AMS-Regular.ttf' } },
+    KaTeX_Caligraphic: { regular: { family: 'SciDocsMathCaligraphic', style: 'normal', file: 'KaTeX_Caligraphic-Regular.ttf' } },
+    KaTeX_Fraktur: { regular: { family: 'SciDocsMathFraktur', style: 'normal', file: 'KaTeX_Fraktur-Regular.ttf' } },
+    KaTeX_SansSerif: { regular: { family: 'SciDocsMathSans', style: 'normal', file: 'KaTeX_SansSerif-Regular.ttf' } },
+    KaTeX_Script: { regular: { family: 'SciDocsMathScript', style: 'normal', file: 'KaTeX_Script-Regular.ttf' } },
+    KaTeX_Typewriter: { regular: { family: 'SciDocsMathTypewriter', style: 'normal', file: 'KaTeX_Typewriter-Regular.ttf' } }
+  };
+
+  /* The face a glyph of a formula is written in: the KaTeX face the preview
+     used for it. A glyph no KaTeX face has falls back to the paper face. */
+  function pdfMathFaceOf(style) {
+    const stack = String(style.family || '');
+    const name = (stack.match(/KaTeX_[A-Za-z]+/) || [''])[0];
+    const set = PDF_MATH_FACES[name];
+    if (!set) return pdfFaceFor(Object.assign({}, style, { kind: 'serif' }));
+    if (style.weight >= 600 && set.bold) return set.bold;
+    if (style.italic && set.italic) return set.italic;
+    if (style.weight >= 600 && set.regular) return set.regular;
+    if (style.italic && set.regular && !set.italic) return set.regular;
+    return set.regular || set.italic || set.bold;
+  }
+
   const pdfScripts = new Map();
 
   function loadPdfScript(url) {
@@ -6973,16 +7013,84 @@ Close with the main takeaway.
     return out;
   }
 
-  /* Every formula of the preview, with the box the browser gave it. */
+  /* Every formula of the preview, with the box the browser gave it. A formula
+     that sits inside a line of text is "inline": its glyphs are written as
+     real text (see pdfMeasureMathText). A display formula keeps its picture. */
   function pdfMeasureMath(root) {
     const out = [];
     Array.from(root.querySelectorAll('.katex')).forEach((katex) => {
       if (katex.parentElement && katex.parentElement.closest('.katex')) return;
       const box = katex.getBoundingClientRect();
       if (box.width < 1 || box.height < 1) return;
-      out.push({ el: katex, rect: box });
+      out.push({ el: katex, rect: box, inline: !(katex.parentElement && katex.parentElement.closest('.katex-display')) });
     });
     return out;
+  }
+
+  /* The glyphs of an inline formula as text: one entry for each letter, at
+     the place the browser gave it. The face is the KaTeX face the preview
+     used, so the glyph sits in the sentence and copies with it. A raised or
+     lowered glyph (a power, an index, a numerator, a denominator) keeps its
+     own place and its own size. */
+  function pdfMeasureMathText(katex) {
+    const glyphs = [];
+    const range = document.createRange();
+    const walker = document.createTreeWalker(katex, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => {
+        if (!node.nodeValue || !/\S/.test(node.nodeValue)) return NodeFilter.FILTER_REJECT;
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_REJECT;
+        if (parent.closest('.katex-mathml, .katex-strut, .strut, .pstrut, .vlist-s')) return NodeFilter.FILTER_REJECT;
+        const cs = getComputedStyle(parent);
+        if (cs.display === 'none' || cs.visibility === 'hidden') return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    let node = walker.nextNode();
+    while (node) {
+      const parent = node.parentElement;
+      const cs = getComputedStyle(parent);
+      const style = pdfStyleOf(cs);
+      style.ascent = pdfAscentOf(style);
+      const value = node.nodeValue;
+      const pattern = /\S(?:.*\S)?/g;
+      let match = pattern.exec(value);
+      while (match) {
+        range.setStart(node, match.index);
+        range.setEnd(node, match.index + match[0].length);
+        const rects = Array.from(range.getClientRects()).filter((rect) => rect.width > 0.1 && rect.height > 0.1);
+        rects.forEach((rect) => {
+          /* A fraction: its numerator sits above its bar, its denominator
+             below. The copy needs a slash between the two. */
+          let frac = null;
+          let barRect = null;
+          const mfrac = parent.closest('.mfrac');
+          if (mfrac) {
+            const bar = mfrac.querySelector('.frac-line');
+            if (bar) {
+              const box = bar.getBoundingClientRect();
+              barRect = { left: box.left, right: box.right, top: box.top, bottom: box.bottom };
+              const mid = (rect.top + rect.bottom) / 2;
+              frac = mid > (box.top + box.bottom) / 2 ? 'den' : 'num';
+            }
+          }
+          glyphs.push({
+            text: match[0],
+            el: parent,
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+            frac: frac,
+            barRect: barRect,
+            style
+          });
+        });
+        match = pattern.exec(value);
+      }
+      node = walker.nextNode();
+    }
+    return glyphs;
   }
 
   /* ------------------------------------------------------------------ *
@@ -7191,6 +7299,62 @@ Close with the main takeaway.
       const figures = pdfMeasurePictures(root);
       const markers = pdfMeasureListMarkers(root, lines);
 
+      /* The glyphs of every inline formula are real text on the line they
+         sit in: they share its page and its place, so a copy of the page
+         reads the sentence with its formula. A glyph joins the line of the
+         text box that holds the formula, the line whose top is nearest to
+         the glyph's own line. */
+      const inlineMath = [];
+      maths.filter((entry) => entry.inline).forEach((entry) => {
+        const glyphs = pdfMeasureMathText(entry.el);
+        if (!glyphs.length) return;
+        const host = entry.el.parentElement;
+        const hostLines = host ? lines.filter((line) => line.el === host) : [];
+        /* The glyphs of one formula in reading order: left to right, and a
+           fraction's numerator before its denominator. The slash of a
+           fraction is written by the draw step. */
+        glyphs.sort((a, b) => a.left - b.left || a.top - b.top);
+        glyphs.forEach((glyph, index) => {
+          /* The line of the host box this glyph sits on: text boxes are set
+             with a fixed line pitch, so the nearest host line owns it. */
+          let owner = null;
+          hostLines.forEach((line) => {
+            const mid = (line.top + line.bottom) / 2;
+            if (!owner || Math.abs((glyph.top + glyph.bottom) / 2 - mid) < Math.abs((glyph.top + glyph.bottom) / 2 - (owner.top + owner.bottom) / 2)) owner = line;
+          });
+          glyph.inlineMath = true;
+          glyph.ownerLine = owner;
+          glyph.line = owner;
+          glyph.host = host;
+          glyph.rect = entry.rect;
+          glyph.formula = entry;
+          glyph.order = index;
+          if (glyph.frac === 'den' && index > 0 && glyphs[index - 1].frac !== 'den') glyph.slashBefore = true;
+          inlineMath.push(glyph);
+        });
+        /* A formula that stands alone in its box (a table cell that holds
+           only a formula, for example) has no line of words to join: it
+           makes a line of its own, so it keeps its page and its copy order. */
+        if (!glyphs.some((glyph) => glyph.ownerLine)) {
+          const box = {
+            top: Math.min.apply(null, glyphs.map((glyph) => glyph.top)),
+            bottom: Math.max.apply(null, glyphs.map((glyph) => glyph.bottom)),
+            left: Math.min.apply(null, glyphs.map((glyph) => glyph.left)),
+            right: Math.max.apply(null, glyphs.map((glyph) => glyph.right)),
+            words: [],
+            el: null,
+            rect: entry.rect,
+            isFormulaLine: true
+          };
+          glyphs.forEach((glyph) => {
+            glyph.ownerLine = box;
+            glyph.line = box;
+          });
+          lines.push(box);
+        }
+      });
+
+
       /* The first row of a table is its header (the sheet paints it that way).
          When the table runs on to another page, that row is drawn again at the
          top of the page and the body starts below it. */
@@ -7216,13 +7380,23 @@ Close with the main takeaway.
          figure or a formula block travels with that block. */
       const units = [];
       const unitOf = new Map();
+      /* The glyphs of an inline formula belong to the line they stand in:
+         the glyph joins the line's unit and is drawn with it. When the
+         formula sits in a box of its own, that box makes a unit of its own
+         and the glyph takes the pages of the box. */
+      const inlineOfLine = new Map();
+      inlineMath.forEach((glyph) => {
+        if (!glyph.ownerLine) return;
+        if (!inlineOfLine.has(glyph.ownerLine)) inlineOfLine.set(glyph.ownerLine, []);
+        inlineOfLine.get(glyph.ownerLine).push(glyph);
+      });
       /* Bands, cells and rules are paint only: they never move a page break.
          A band that crosses a page edge (the contents panel, a long table) is
          cut to each page it crosses. A cell of a kept block (a table row, a
          figure, a formula) travels with that block instead. */
       const bands = [];
       const attach = (item) => {
-        const el = item.el ? pdfKeepUnit(item.el, root, usablePx) : null;
+        const el = item.inlineMath ? null : item.el ? pdfKeepUnit(item.el, root, usablePx) : null;
         if (!el && item.rect && (item.fill || item.sides)) {
           item.band = true;
           bands.push(item);
@@ -7237,6 +7411,9 @@ Close with the main takeaway.
             unitOf.set(el, unit);
             units.push(unit);
           }
+        } else if (item.inlineMath && item.ownerLine) {
+          /* Glyphs of an inline formula travel with their line. */
+          return null;
         } else {
           /* A line, a marker or a picture that is not inside a kept block
              takes the pages by itself. */
@@ -7248,9 +7425,20 @@ Close with the main takeaway.
         unit.items.push(item);
         return unit;
       };
-      lines.forEach(attach);
+      const attachLine = (line) => {
+        const unit = attach(line);
+        (inlineOfLine.get(line) || []).forEach((glyph) => {
+          if (glyph.unitDone) return;
+          glyph.unitDone = true;
+          glyph.unit = unit;
+          glyph.unitTop = unit.top;
+          glyph.unitBottom = unit.bottom;
+          unit.items.push(glyph);
+        });
+      };
+      lines.forEach(attachLine);
       blocks.forEach(attach);
-      maths.forEach(attach);
+      maths.filter((entry) => !entry.inline).forEach(attach);
       figures.forEach(attach);
       markers.forEach(attach);
 
@@ -7310,13 +7498,25 @@ Close with the main takeaway.
         faces.set(face.file, face);
         return face;
       };
+      const needMathFace = (style) => {
+        const face = pdfMathFaceOf(style);
+        faces.set(face.file, face);
+        return face;
+      };
       lines.forEach((line) => line.words.forEach((word) => {
         word.face = needFace(word.style);
         word.ink = pdfColorOf(word.style.color) || [17, 24, 39];
         word.sizePt = word.style.size * pxToPt;
         word.baseline = word.top + word.style.ascent;
       }));
+      inlineMath.forEach((glyph) => {
+        glyph.face = needMathFace(glyph.style);
+        glyph.ink = pdfColorOf(glyph.style.color) || [17, 24, 39];
+        glyph.sizePt = glyph.style.size * pxToPt;
+        glyph.baseline = glyph.top + glyph.style.ascent;
+      });
       const markerFace = needFace({ size: 11.5, weight: 400, italic: false, family: 'Palatino', kind: 'serif' });
+
 
       const JsPdf = JsPDF;
       const doc = new JsPdf({ unit: 'pt', format: format.key, orientation: 'portrait', compress: true });
@@ -7349,11 +7549,13 @@ Close with the main takeaway.
       const linesByPage = byPage(lines);
       const markersByPage = byPage(markers);
 
-      /* Formulas are drawn before the pages are written: each one is a
-         picture, and a picture cannot be added inside a half-written page
-         list as easily as text. */
+      /* Display formulas are drawn before the pages are written: each one is
+         a picture, and a picture cannot be added inside a half-written page
+         list as easily as text. An inline formula is text and needs no
+         picture. */
       const mathPictures = new Map();
       for (const entry of maths) {
+        if (entry.inline) continue;
         const wPt = entry.rect.width * pxToPt;
         const hPt = entry.rect.height * pxToPt;
         const picture = await pdfRasterMath(entry.el, PDF_MATH_SCALE);
@@ -7361,24 +7563,84 @@ Close with the main takeaway.
       }
 
       /* One line of words at the browser's own places, each with a space in
-         front of it so a copy of the page keeps its spaces. */
+         front of it so a copy of the page keeps its spaces. The glyphs of an
+         inline formula stand on the line in their own places, in their own
+         faces, so the sentence copies with its formula. */
       const drawWords = (line, yOf) => {
-        line.words.forEach((word, index) => {
-          let spaceWidth = 0;
-          if (index > 0) {
-            doc.setFont(word.face.family, word.face.style);
-            doc.setFontSize(word.sizePt);
-            spaceWidth = doc.getStringUnitWidth(' ') * word.sizePt;
-          }
-          const x = toX(word.left);
+        const marks = [];
+        line.words.forEach((word) => marks.push(word));
+        /* An inline formula follows its line: on a table that runs on to a
+           new page, the line is drawn again as a heading row and its formula
+           comes with it. */
+        (inlineOfLine.get(line) || []).forEach((glyph) => {
+          if (glyph.line !== line) return;
+          marks.push(glyph);
+        });
+        /* Reading order on the line: left to right. The glyphs of one
+           formula keep their own order, so a fraction reads top to bottom. */
+        marks.sort((a, b) => {
+          if (a.inlineMath && b.inlineMath && a.formula === b.formula) return a.order - b.order;
+          return a.left - b.left || (a.inlineMath ? -1 : 0) - (b.inlineMath ? -1 : 0);
+        });
+        const yOfMark = (mark) => {
+          if (mark.inlineMath) return yOf({ baseline: mark.baseline });
+          return yOf(mark);
+        };
+        /* A space before a mark: between two words it is always there; next
+           to a formula it is there only when the browser left a word gap. */
+        const gapSpace = (prev, mark) => {
+          if (!prev) return 0;
+          const wordSpace = (style) => {
+            if (!pdfMetricContext) pdfMetricContext = document.createElement('canvas').getContext('2d');
+            let width = style.size * 0.25;
+            try {
+              pdfMetricContext.font = (style.italic ? 'italic ' : '') + (style.weight >= 600 ? '700 ' : '400 ') + style.size + 'px ' + style.family;
+              width = pdfMetricContext.measureText(' ').width || width;
+            } catch (_) { /* the fallback remains */ }
+            return width;
+          };
+          const bothMath = prev.inlineMath && mark.inlineMath && prev.formula === mark.formula;
+          if (bothMath) return 0;
+          if (!prev.inlineMath && !mark.inlineMath) return 1;
+          const gap = mark.left - prev.right;
+          return gap > 0.55 * wordSpace(mark.style) ? 1 : 0;
+        };
+        let prev = null;
+        marks.forEach((mark) => {
+          const spaceWidth = (() => {
+            if (!gapSpace(prev, mark)) return 0;
+            doc.setFont(mark.face.family, mark.face.style);
+            doc.setFontSize(mark.sizePt);
+            return doc.getStringUnitWidth(' ') * mark.sizePt;
+          })();
+          const x = toX(mark.left);
           /* A word must stay inside the text block: a rounding error at the
              right margin must not push it over the edge. */
-          if (x + doc.getStringUnitWidth(word.text) * word.sizePt > format.width - format.marginX + 1) {
+          if (x + doc.getStringUnitWidth(mark.text) * mark.sizePt > format.width - format.marginX + 1) {
+            prev = mark;
             return;
           }
-          pdfWriteWord(doc, word, x, yOf(word), word.sizePt, spaceWidth);
+          if (mark.inlineMath && mark.slashBefore) {
+            /* The bar of a stacked fraction, and a small slash at its right
+               end: the page shows 1 over 2 and the copy reads 1/2. */
+            const bar = mark.barRect;
+            if (bar) {
+              const barY = yOf({ baseline: bar.bottom });
+              const barH = yOf({ baseline: bar.top }) - barY;
+              doc.setFillColor(mark.ink[0], mark.ink[1], mark.ink[2]);
+              doc.rect(toX(bar.left), Math.min(barY, barY + barH), (bar.right - bar.left) * pxToPt, Math.max(0.45, Math.abs(barH)), 'F');
+              doc.setFont(mark.face.family, mark.face.style);
+              const slashSize = mark.sizePt * 0.55;
+              doc.setFontSize(slashSize);
+              doc.setTextColor(mark.ink[0], mark.ink[1], mark.ink[2]);
+              doc.text('/', toX((bar.left + bar.right) / 2), yOf({ baseline: (bar.top + bar.bottom) / 2 }) + slashSize * 0.3, { align: 'center' });
+            }
+          }
+          pdfWriteWord(doc, mark, x, yOfMark(mark), mark.sizePt, spaceWidth);
+          prev = mark;
         });
       };
+
 
       const drawPageDecor = (pageNumber) => {
         const shift = pageShifts[pageNumber - 1] || 0;

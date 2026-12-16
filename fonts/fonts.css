@@ -1,0 +1,77 @@
+/* Paper faces for the document and its PDF export.
+   Palatino: URW P052 (GPL, with font exception), the metric twin of the
+   Iowan Old Style / Palatino family the paper asks for.
+   Jakarta and JetBrains Mono: the interface faces, bundled as well so an
+   export without a network still draws the same letters. */
+
+@font-face {
+  font-family: "SciDocs Serif";
+  src: url("Palatino-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Serif";
+  src: url("Palatino-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Serif";
+  src: url("Palatino-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Serif";
+  src: url("Palatino-BoldItalic.ttf") format("truetype");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Sans";
+  src: url("Jakarta-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Sans";
+  src: url("Jakarta-Italic.ttf") format("truetype");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Sans";
+  src: url("Jakarta-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Mono";
+  src: url("JetBrainsMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "SciDocs Mono";
+  src: url("JetBrainsMono-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}

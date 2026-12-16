@@ -1,10 +1,10 @@
 /* SciDocs offline shell. Bump CACHE and the ?v= tags in index.html together. */
-const CACHE = 'scidocs-v1.3.13';
+const CACHE = 'scidocs-v1.3.14';
 const CORE = [
   './',
   './index.html',
-  './styles.css?v=1.3.13',
-  './app.js?v=1.3.13',
+  './styles.css?v=1.3.14',
+  './app.js?v=1.3.14',
   './manifest.webmanifest',
   './icon-192.png',
   './icon-512.png'

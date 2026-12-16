@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.3.14] - 2026-12-15
+
+### Fixed
+
+- **An inline formula now copies with its sentence.** A formula inside a line of text was a picture in the PDF, so a copy of the page left a gap where the formula stood, and its Greek letters and math signs were lost. Each glyph of an inline formula is now real text in the KaTeX face the preview used, at the browser's own place, so a copy reads `Inline math such as ℏω(n + 1/2) must stay in the line, and a Greek α, β, γ …`. A stacked fraction keeps its bar and copies as `1/2`, and a formula that stands alone in a table cell copies too. A display formula is still a 4× raster, so it keeps its exact shape.
+
+- **The KaTeX faces ship with the app** (`fonts/KaTeX_*.ttf`), so the export draws the same letter shapes offline.
+
+- **The version is bumped** to 1.3.14 in the page, the cache name and the file names, so an old cache is dropped when the new one installs.
+
 ## [1.3.13] - 2026-12-14
 
 ### Fixed

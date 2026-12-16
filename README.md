@@ -2,7 +2,7 @@
 
 https://mh-studioz.github.io/scidocs/
 
-v1.3.9
+v1.3.14
 
 [Release notes](CHANGELOG.md)
 
@@ -175,7 +175,7 @@ If the model returns invalid KaTeX, SciDocs AI automatically sends one correctio
 - **Info** explains what the browser preview supports and where a full TeX compile is needed.
 - **Guide** explains the workflow in the app; this README is the longer reference.
 - The inline/display math toolbar buttons do not add `$` delimiters when the cursor is already inside math; they show a short notice instead. Empty wraps use a valid `$ $` or `$$ $$` pair, and boundary insertions add separation so a new `$$` is not formed accidentally.
-- Projects autosave to `IndexedDB` (with a `localStorage` mirror). PDF export writes a real PDF file in the browser: body text stays selectable, formulas are embedded as 4× rasters of the MathJax rendering, figures use the attached images, and headings, tables and figures keep their captions across page breaks. Page numbers and a running title are added. If the exporter cannot start at all, it opens the print dialog instead so you can still choose “Save as PDF”.
+- Projects autosave to `IndexedDB` (with a `localStorage` mirror). PDF export writes a real PDF file in the browser: the paper's own faces are embedded and the body text stays selectable with its spaces, an inline formula is written as real text in the KaTeX faces so it copies with the sentence around it, a display formula is embedded as a 4× raster of the MathJax rendering, figures use the attached images, and headings, tables and figures keep their captions across page breaks. A **paper size** picker next to **Export PDF** chooses A4 or Letter and remembers the choice. Page numbers and a running title are added, and a table that runs onto the next page repeats its row of headings. If the exporter cannot start at all, it opens the print dialog instead so you can still choose “Save as PDF”.
 
 ## History and backups
 
@@ -185,7 +185,7 @@ Open **History** in the project toolbar. SciDocs keeps up to 20 snapshots per pr
 
 ## Offline use
 
-SciDocs registers a small service worker after the first visit. The app shell, icons and the libraries loaded from jsDelivr and Google Fonts are cached, so the editor and preview reopen offline. AI refinement still needs a network connection because it calls your provider. Use the browser’s **Install** action (or **Add to Home Screen**) for a standalone window. If a cached asset is stale after an update, reload once while online.
+SciDocs registers a small service worker after the first visit. The app shell, icons and the libraries loaded from jsDelivr and Google Fonts are cached, so the editor and preview reopen offline. AI refinement still needs a network connection because it calls your provider. Use the browser’s **Install** action (or **Add to Home Screen**) for a standalone window. The worker asks the network first for the app's own files (`index.html`, `app.js`, `styles.css`) and keeps the saved copy for offline use, so a reload shows the build that is on the server and an old cached `app.js` cannot hold the page back. Each version uses a new cache name and new `?v=` tags, so the previous cache is dropped when the new one installs. Libraries from jsDelivr and Google Fonts still come from the saved copy first.
 
 ## Preview scope
 
